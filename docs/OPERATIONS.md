@@ -2,22 +2,30 @@
 
 ## Environment
 
-`pnpm dev` and `pnpm start` load `.env`. Keep credentials outside version control.
+`pnpm dev` and `pnpm start` load `.env` (`src/server.ts` via `src/config.ts`). `pnpm local` (`scripts/local.ts`) does not load `.env`; it generates local credentials in `.tooling/local/config.json`, sets `DATABASE_URL` and `PAYLOAD_KEY`, defaults `ALLOWED_ORIGINS` and optional `TESTNET_FAUCET_KEY_FILE`, and then imports `src/server.ts`. Serverless deployments (`api/index.js`) import `dist/server.js` with `VERCEL=1`. Keep credentials outside version control.
 
-| Variable | Purpose |
-| --- | --- |
-| `DATABASE_URL` | Required PostgreSQL connection URL |
-| `PAYLOAD_KEY` | Required 32-byte encryption key as 64 hex characters |
-| `POSTGRES_PASSWORD` | Password for the provided Compose service |
-| `ALLOWED_ORIGINS` | Comma-separated origins; defaults to localhost:5173 |
-| `TESTNET_RPC_URLS` | Fixed trusted testnet RPC endpoints |
-| `LOCAL_RPC_URLS` | Endpoints for explicitly configured local-network profiles |
-| `DEPLOYMENT_REGISTRY` | Optional absolute deployment-registry path |
-| `HOST` / `PORT` | Listen address; defaults to 127.0.0.1:3001 |
-| `TESTNET_FAUCET_KEY_FILE` | Optional server-only mode-0600 issuer JSON file with `admin` |
-| `TESTNET_FAUCET_SECRET` | Optional server-only dedicated testnet issuer key; takes precedence over the file |
-| `CRON_SECRET` | Dedicated bearer capability for the authenticated scheduled job endpoint |
-| `WORKERS_ENABLED` | Leave enabled; `0` pauses worker sends for maintenance |
+Malformed optional booleans, ports, and durations fail startup immediately and report only the invalid variable name in the error output.
+
+| Variable | Requirement / Default | Runtime mode | Purpose |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | Required; auto-set by `scripts/local.ts` | `local` (auto-set), `server`, `serverless`, `migrate` | PostgreSQL connection URL |
+| `PAYLOAD_KEY` | Required (64 lowercase hex chars); auto-set by `scripts/local.ts` | `local` (auto-set), `server`, `serverless` | 32-byte encryption key for signed payloads |
+| `POSTGRES_PASSWORD` | Required by `compose.yaml` | `compose` only | Password for the provided Compose PostgreSQL service |
+| `ALLOWED_ORIGINS` | Optional; defaults to `http://localhost:5173` (`server`/`serverless`) or localhost/127.0.0.1 ports `5173,4173` (`local`) | `local`, `server`, `serverless` | Comma-separated allowed CORS origins |
+| `TESTNET_RPC_URLS` | Optional; defaults to `https://soroban-testnet.stellar.org` | `local`, `server`, `serverless` | Comma-separated fixed trusted testnet RPC endpoints |
+| `LOCAL_RPC_URLS` | Optional; defaults to `http://127.0.0.1:8000/soroban/rpc` | `local`, `server`, `serverless` | Comma-separated endpoints for explicitly configured local-network profiles |
+| `DEPLOYMENT_REGISTRY` | Optional; defaults to `sdk/deployments/index.json` | `local`, `server`, `serverless` | Path to deployment registry JSON |
+| `HOST` | Optional; defaults to `127.0.0.1` | `local`, `server` (ignored when `VERCEL=1`) | Listen host for the standalone HTTP server |
+| `PORT` | Optional (`1`–`65535`); defaults to `3001` | `local`, `server` (ignored when `VERCEL=1`) | Listen port for the standalone HTTP server |
+| `VERCEL` | Optional boolean (`0`/`1`/`true`/`false`); defaults to `false` | `local`, `server`, `serverless` (`1` on Vercel) | Enables serverless mode (no listener/`setInterval`, `trustProxy`, 3-conn PG pool) |
+| `TESTNET_FAUCET_KEY_FILE` | Optional; no default (`local` checks `.tooling/testnet/keys.json`) | `local`, `server`, `serverless` (ignored if `TESTNET_FAUCET_SECRET` is set) | Mode-0600 issuer JSON file containing `admin` |
+| `TESTNET_FAUCET_SECRET` | Optional; no default (takes precedence over `TESTNET_FAUCET_KEY_FILE`) | `local`, `server`, `serverless` | Server-only dedicated testnet issuer key |
+| `CRON_SECRET` | Optional at startup; required to authorize `/v1/internal/run` | `local`, `server`, `serverless` | Dedicated bearer capability for the authenticated scheduled job endpoint |
+| `WORKERS_ENABLED` | Optional boolean (`0`/`1`/`true`/`false`); defaults to `true` (`1`) | `local`, `server`, `serverless` | `0`/`false` pauses worker sends for maintenance |
+| `WORKER_INTERVAL_MS` | Optional positive duration (`ms`/`s`/`m` or integer ms); defaults to `1000` | `local`, `server` (unused in `serverless`) | Standalone server worker polling interval |
+| `PRUNE_INTERVAL_MS` | Optional positive duration (`ms`/`s`/`m` or integer ms); defaults to `60000` | `local`, `server` (unused in `serverless`) | Standalone server retention pruning interval |
+| `PG_CONNECTION_TIMEOUT_MS` | Optional positive duration (`ms`/`s`/`m` or integer ms); defaults to `5000` | `local`, `server`, `serverless` | PostgreSQL pool connection timeout |
+| `PG_STATEMENT_TIMEOUT_MS` | Optional positive duration (`ms`/`s`/`m` or integer ms); defaults to `10000` | `local`, `server`, `serverless` | PostgreSQL statement timeout |
 
 Generate the encryption key with `openssl rand -hex 32`. Back it up securely with the database and preserve it across restarts. Replacing it while unresolved payloads exist prevents their decryption. It must never appear in browser configuration or logs.
 

@@ -76,3 +76,125 @@ it("resumes only the exact signed restoration with matching identity and expired
     { ...attempt, evidence: { ...evidence, before: { ledger: 121, entries: [{ key: "unrelated", status: "missing", liveUntilLedger: null }] }, expiryWitnesses: [{ key: "unrelated", observedLiveLedger: 100, liveUntilLedger: 120 }] } },
   ]) expect(() => verifyRestorationAttempt(changed, bundle)).toThrow();
 });
+
+it("retains separate valid witnesses for two pinned entries across overlapping ledger progression", () => {
+  const step100 = {
+    ...identity,
+    ...restorationEvidence(
+      identity,
+      {
+        ledger: 100,
+        entries: [
+          { key: "instance-a", status: "live", liveUntilLedger: 120 },
+          { key: "code-a", status: "live", liveUntilLedger: 150 },
+        ],
+      },
+      undefined,
+    ),
+  };
+  expect(step100.expiredKeys).toEqual([]);
+  expect(step100.allMissingKeysHaveExpiryWitnesses).toBe(false);
+  expect(step100.expiryWitnesses).toEqual([
+    { key: "instance-a", observedLiveLedger: 100, liveUntilLedger: 120 },
+    { key: "code-a", observedLiveLedger: 100, liveUntilLedger: 150 },
+  ]);
+
+  // At ledger 121, instance-a has expired while code-a is still live.
+  const step121 = {
+    ...identity,
+    ...restorationEvidence(
+      identity,
+      {
+        ledger: 121,
+        entries: [
+          { key: "instance-a", status: "missing_requires_archive_verification", liveUntilLedger: null },
+          { key: "code-a", status: "live", liveUntilLedger: 150 },
+        ],
+      },
+      step100,
+    ),
+  };
+  expect(step121.expiredKeys).toEqual(["instance-a"]);
+  expect(step121.allMissingKeysHaveExpiryWitnesses).toBe(true);
+  expect(step121.expiryWitnesses).toEqual([
+    { key: "instance-a", observedLiveLedger: 100, liveUntilLedger: 120 },
+    { key: "code-a", observedLiveLedger: 121, liveUntilLedger: 150 },
+  ]);
+
+  // At ledger 140, an inconclusive missing observation for code-a (<= 150) must not count as expired.
+  const step140 = {
+    ...identity,
+    ...restorationEvidence(
+      identity,
+      {
+        ledger: 140,
+        entries: [
+          { key: "instance-a", status: "missing_requires_archive_verification", liveUntilLedger: null },
+          { key: "code-a", status: "missing_requires_archive_verification", liveUntilLedger: null },
+        ],
+      },
+      step121,
+    ),
+  };
+  expect(step140.expiredKeys).toEqual(["instance-a"]);
+  expect(step140.allMissingKeysHaveExpiryWitnesses).toBe(false);
+
+  // At ledger 151, both entries are past their respective liveUntilLedgers.
+  const step151 = {
+    ...identity,
+    ...restorationEvidence(
+      identity,
+      {
+        ledger: 151,
+        entries: [
+          { key: "instance-a", status: "missing_requires_archive_verification", liveUntilLedger: null },
+          { key: "code-a", status: "missing_requires_archive_verification", liveUntilLedger: null },
+        ],
+      },
+      step140,
+    ),
+  };
+  expect(step151.expiredKeys).toEqual(["instance-a", "code-a"]);
+  expect(step151.allMissingKeysHaveExpiryWitnesses).toBe(true);
+  expect(step151.expiryWitnesses).toEqual([
+    { key: "instance-a", observedLiveLedger: 100, liveUntilLedger: 120 },
+    { key: "code-a", observedLiveLedger: 121, liveUntilLedger: 150 },
+  ]);
+
+  // At ledger 160, restoring only instance-a updates its witness without clearing code-a's expiry witness.
+  const step160 = {
+    ...identity,
+    ...restorationEvidence(
+      identity,
+      {
+        ledger: 160,
+        entries: [
+          { key: "instance-a", status: "live", liveUntilLedger: 260 },
+          { key: "code-a", status: "missing_requires_archive_verification", liveUntilLedger: null },
+        ],
+      },
+      step151,
+    ),
+  };
+  expect(step160.expiredKeys).toEqual(["code-a"]);
+  expect(step160.allMissingKeysHaveExpiryWitnesses).toBe(true);
+  expect(step160.expiryWitnesses).toEqual([
+    { key: "instance-a", observedLiveLedger: 160, liveUntilLedger: 260 },
+    { key: "code-a", observedLiveLedger: 121, liveUntilLedger: 150 },
+  ]);
+
+  // Once both entries are live at ledger 161, historical expired witnesses do not mark a live snapshot as expired.
+  const step161 = restorationEvidence(
+    identity,
+    {
+      ledger: 161,
+      entries: [
+        { key: "instance-a", status: "live", liveUntilLedger: 260 },
+        { key: "code-a", status: "live", liveUntilLedger: 261 },
+      ],
+    },
+    step151,
+  );
+  expect(step161.expiredKeys).toEqual([]);
+  expect(step161.allMissingKeysHaveExpiryWitnesses).toBe(false);
+});

@@ -32,3 +32,83 @@ The independently operated SDF and Tatum endpoints both acknowledged the same tr
 With a sibling contracts checkout, run `pnpm --filter @mierkhat/sdk check:restoration` to inspect all fixed contract-instance and code entries on the real network. The public report distinguishes live entries from missing entries requiring archive verification and records the earliest actual expiry ledger. It never treats a missing RPC entry alone as proof of archival.
 
 Once entries actually expire, `pnpm --filter @mierkhat/sdk check:restoration -- --restore` uses the dedicated test account and normal preparation/signature policy for a separate RestoreFootprint transaction. It records the public hash before submission, requires the missing entries to become live, and re-verifies the immutable deployment. Live entries do not satisfy archived-state acceptance. Public testnet TTL cannot be shortened; cold/restored resource measurement must follow a genuine transition.
+
+## Non-browser SDK initialization and read-only queries
+
+Node and CLI consumers can load a pinned testnet bundle and query account state directly through `@mierkhat/sdk` without `WalletAdapter`, browser `Storage`, or any frontend dependency.
+
+```ts
+import { readFile } from "node:fs/promises";
+import {
+  TESTNET_READER,
+  accountState,
+  bundleSchema,
+  loadDeployment,
+  rpc,
+  validateBundle,
+  type DeploymentBundle,
+} from "@mierkhat/sdk";
+
+const raw = await readFile(
+  new URL("./sdk/deployments/index.json", import.meta.url),
+  "utf8",
+);
+const bundles = bundleSchema.array().parse(JSON.parse(raw));
+const candidate = bundles.find(
+  (entry) => entry.environment === "testnet" && entry.enabled && !entry.migration,
+);
+if (!candidate) throw new Error("No enabled non-migration testnet bundle found");
+
+const server = new rpc.Server("https://soroban-testnet.stellar.org");
+const bundle: DeploymentBundle = await loadDeployment(
+  validateBundle(candidate),
+  server,
+  TESTNET_READER,
+);
+
+const state = await accountState(bundle, server, TESTNET_READER);
+console.log({
+  epoch: bundle.epoch,
+  owner: state.owner,
+  funded: state.funded,
+  ledger: state.ledger,
+  sharesRaw: state.sharesRaw,
+  tokens: state.tokens,
+});
+```
+
+- `validateBundle` and `loadDeployment` ([`sdk/src/policy.ts`](../sdk/src/policy.ts), [`sdk/src/rpc.ts`](../sdk/src/rpc.ts)) verify the bundle schema, network passphrase, pinned contract WASM hashes, token metadata, on-chain profile hash, and `TESTNET_READER` account thresholds.
+- `accountState` ([`sdk/src/live.ts`](../sdk/src/live.ts)) queries Horizon (`https://horizon-testnet.stellar.org`) and Soroban contract `balance` views read-only; unfunded accounts return `{ owner, funded: false, tokens: [], ledger }`.
+- Reproducible offline verification: [`sdk/src/rpc.test.ts`](../sdk/src/rpc.test.ts) (`pnpm --filter @mierkhat/sdk test`) exercises `bundleSchema`, `validateBundle`, `loadDeployment`, and `accountState` against the checked-in [`sdk/deployments/index.json`](../sdk/deployments/index.json) bundle using mocked `rpc.Server` and `Horizon.Server` responses. Live calls against `https://soroban-testnet.stellar.org` and `https://horizon-testnet.stellar.org` require outbound network access and are not executed by the offline unit suite.
+
+## Storage adapter behavior in private or restricted browser sessions
+
+Client-side recovery helpers in [`sdk/src/recovery.ts`](../sdk/src/recovery.ts) (`rememberPending`, `rememberObservation`, `readPendingRecords`) and [`sdk/src/controller.ts`](../sdk/src/controller.ts) (`persistPending`) accept any `RecoveryStorage` / `Pick<Storage, ...>` adapter and never throw when browser storage is blocked, full, or silently discarding writes.
+
+```ts
+import {
+  readPendingRecords,
+  rememberPending,
+  type PendingPointer,
+  type RecoveryStorage,
+} from "@mierkhat/sdk";
+
+function recordAttempt(pointer: PendingPointer, storage: RecoveryStorage) {
+  const saved = rememberPending(pointer, storage);
+  if (!saved) {
+    // Persistence is unavailable (e.g., SecurityError, QuotaExceededError, or silent no-op).
+    // Keep the pointer in memory and show the public transaction hash without claiming it was saved.
+    return {
+      saved: false as const,
+      publicHash: pointer.hash,
+      message: `Browser storage is unavailable. Track this transaction using its public hash: ${pointer.hash}`,
+    };
+  }
+  return { saved: true as const, publicHash: pointer.hash };
+}
+```
+
+- `rememberPending` validates the pointer with `recoveryRecordSchema` (rejecting extra fields such as `signedXdr`), writes JSON to `mierkhat.pending.<environment>.<hash>` (or `mierkhat.terminal.<environment>.<hash>` for terminal records), and confirms read-back (`storage.getItem(key) === json`). If `setItem` or `getItem` throws or read-back does not match, it returns `false`.
+- `rememberObservation` returns `false` if `pointer.hash !== observation.hash` or if `rememberPending` fails.
+- `readPendingRecords` catches storage exceptions (`length`, `key`, `getItem`) and returns `[]` so in-memory tracking can continue without crashing.
+- Reproducible offline verification: [`sdk/src/recovery.test.ts`](../sdk/src/recovery.test.ts) (`pnpm --filter @mierkhat/sdk test`) verifies `rememberPending` and `rememberObservation` returning `false` when storage throws or silently no-ops, and verifies `readPendingRecords` returning `[]` when `length`/`key`/`getItem` throw. Live browser private-browsing UI rendering is not reproduced in the Node unit suite.

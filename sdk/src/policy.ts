@@ -32,6 +32,187 @@ export function assert(
 ): asserts ok {
   if (!ok) throw new MierkhatError(code, copyKey);
 }
+
+/** Safe, operator-facing classification for deployment and domain validation errors. */
+export type DeploymentValidationCategory =
+  | "malformed_bundle"
+  | "unsupported_epoch"
+  | "network_mismatch";
+
+export type DeploymentValidationErrorCode =
+  | "MalformedBundle"
+  | "ProfileHash"
+  | "Alias"
+  | "PairShape"
+  | "MigrationAlias"
+  | "MigrationAssets"
+  | "TokenMetadata"
+  | "BadAmount"
+  | "Overflow"
+  | "Zero"
+  | "DeploymentDisabled"
+  | "UnsupportedDeployment"
+  | "DraftDomain"
+  | "RpcNetwork"
+  | "LookupNetwork"
+  | "WrongDomain";
+
+export interface DeploymentValidationDescription {
+  category: DeploymentValidationCategory;
+  code: DeploymentValidationErrorCode;
+  copyKey: string;
+  summary: string;
+  action: string;
+}
+
+/**
+ * Typed mapping from deployment validation error codes to safe, actionable
+ * descriptions distinguishing malformed bundles, unsupported epochs, and network mismatches.
+ */
+export const DEPLOYMENT_VALIDATION_ERRORS: Record<
+  DeploymentValidationErrorCode,
+  DeploymentValidationDescription
+> = {
+  MalformedBundle: {
+    category: "malformed_bundle",
+    code: "MalformedBundle",
+    copyKey: "route.changed",
+    summary: "Deployment bundle failed schema or field-format validation.",
+    action: "Regenerate or re-fetch the deployment bundle from a trusted artifact.",
+  },
+  ProfileHash: {
+    category: "malformed_bundle",
+    code: "ProfileHash",
+    copyKey: "route.changed",
+    summary: "Bundle profile digest or internal network identifier is inconsistent.",
+    action: "Verify the bundle profileHash and networkPassphrase match the pinned deployment.",
+  },
+  Alias: {
+    category: "malformed_bundle",
+    code: "Alias",
+    copyKey: "route.changed",
+    summary: "Deployment bundle reuses a contract or asset address across distinct roles.",
+    action: "Ensure guard, vault, router, factory, pairs, and assets have unique addresses.",
+  },
+  PairShape: {
+    category: "malformed_bundle",
+    code: "PairShape",
+    copyKey: "route.changed",
+    summary: "Bundle asset entry has an invalid pair configuration for settlement.",
+    action: "Set pair to null only for the settlement asset and provide a pair for all others.",
+  },
+  MigrationAlias: {
+    category: "malformed_bundle",
+    code: "MigrationAlias",
+    copyKey: "route.changed",
+    summary: "Migration destination vault address collides with an existing bundle address.",
+    action: "Use a distinct destination vault address that is not a source contract or asset.",
+  },
+  MigrationAssets: {
+    category: "malformed_bundle",
+    code: "MigrationAssets",
+    copyKey: "route.changed",
+    summary: "Migration destination assets contain duplicates, collisions, or invalid pairs.",
+    action: "Ensure destination assets are unique and match the settlement pair rule.",
+  },
+  TokenMetadata: {
+    category: "malformed_bundle",
+    code: "TokenMetadata",
+    copyKey: "route.changed",
+    summary: "Bundle token metadata list does not match the required route assets.",
+    action: "Include one metadata entry per unique asset, settlement token, and migration asset.",
+  },
+  BadAmount: {
+    category: "malformed_bundle",
+    code: "BadAmount",
+    copyKey: "input.invalid",
+    summary: "Bundle fee ceiling is not a valid unsigned integer string.",
+    action: "Provide feeCeilingStroops as a base-10 positive integer string.",
+  },
+  Overflow: {
+    category: "malformed_bundle",
+    code: "Overflow",
+    copyKey: "input.too_large",
+    summary: "Bundle fee ceiling exceeds the supported i128 integer range.",
+    action: "Reduce feeCeilingStroops to fit within signed 128-bit integer bounds.",
+  },
+  Zero: {
+    category: "malformed_bundle",
+    code: "Zero",
+    copyKey: "input.positive",
+    summary: "Bundle fee ceiling must be greater than zero.",
+    action: "Set feeCeilingStroops to a positive stroop amount.",
+  },
+  DeploymentDisabled: {
+    category: "unsupported_epoch",
+    code: "DeploymentDisabled",
+    copyKey: "route.unsupported",
+    summary: "Deployment is disabled, unreviewed, or targets an unsupported environment.",
+    action: "Select an enabled, reviewed non-mainnet deployment epoch for signing.",
+  },
+  UnsupportedDeployment: {
+    category: "unsupported_epoch",
+    code: "UnsupportedDeployment",
+    copyKey: "route.unsupported",
+    summary: "No configured deployment matches the requested environment or epoch.",
+    action: "Switch to a supported deployment epoch.",
+  },
+  DraftDomain: {
+    category: "unsupported_epoch",
+    code: "DraftDomain",
+    copyKey: "route.changed",
+    summary: "Draft environment, epoch, or revision does not match the active deployment.",
+    action: "Refresh the draft against the current deployment epoch before preparing or signing.",
+  },
+  RpcNetwork: {
+    category: "network_mismatch",
+    code: "RpcNetwork",
+    copyKey: "network.wrong",
+    summary: "Connected RPC server network passphrase does not match the deployment bundle.",
+    action: "Point the RPC client to the network matching the deployment bundle.",
+  },
+  LookupNetwork: {
+    category: "network_mismatch",
+    code: "LookupNetwork",
+    copyKey: "route.changed",
+    summary: "Candidate deployment bundles for observation span multiple networks.",
+    action: "Filter candidate deployment bundles to a single network passphrase.",
+  },
+  WrongDomain: {
+    category: "network_mismatch",
+    code: "WrongDomain",
+    copyKey: "route.changed",
+    summary: "Intent network ID, guard address, or profile hash does not match the bundle.",
+    action: "Rebuild the intent using the active deployment network ID, guard, and profile hash.",
+  },
+};
+
+/**
+ * Maps a deployment or domain validation error to a safe, actionable description
+ * without altering any underlying validation or policy decision.
+ */
+export function describeDeploymentValidationError(
+  error: unknown,
+): DeploymentValidationDescription | undefined {
+  if (
+    error &&
+    typeof error === "object" &&
+    "name" in error &&
+    error.name === "ZodError"
+  )
+    return DEPLOYMENT_VALIDATION_ERRORS.MalformedBundle;
+  if (
+    error instanceof MierkhatError &&
+    Object.prototype.hasOwnProperty.call(
+      DEPLOYMENT_VALIDATION_ERRORS,
+      error.code,
+    )
+  )
+    return DEPLOYMENT_VALIDATION_ERRORS[
+      error.code as DeploymentValidationErrorCode
+    ];
+  return undefined;
+}
 export function validateBundle(
   value: unknown,
   purpose: "sign" | "read" = "sign",

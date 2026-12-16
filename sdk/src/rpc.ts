@@ -401,7 +401,14 @@ export async function decodeKnownReceipt(
     const address = Address.fromScAddress(
       root.func.invokeContract.contractAddress,
     ).toString();
-    b = candidates.find((candidate) => candidate.guard === address) ?? b;
+    const fnName = root.func.invokeContract.functionName.toString();
+    b =
+      candidates.find(
+        (candidate) =>
+          candidate.guard === address && rootMethod(candidate) === fnName,
+      ) ??
+      candidates.find((candidate) => candidate.guard === address) ??
+      b;
   }
   if (result.status === rpc.Api.GetTransactionStatus.FAILED)
     return {

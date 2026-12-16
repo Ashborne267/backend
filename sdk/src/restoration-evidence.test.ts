@@ -76,3 +76,45 @@ it("resumes only the exact signed restoration with matching identity and expired
     { ...attempt, evidence: { ...evidence, before: { ledger: 121, entries: [{ key: "unrelated", status: "missing", liveUntilLedger: null }] }, expiryWitnesses: [{ key: "unrelated", observedLiveLedger: 100, liveUntilLedger: 120 }] } },
   ]) expect(() => verifyRestorationAttempt(changed, bundle)).toThrow();
 });
+
+it("reports bounded diagnostic reasons, identifies expired witnesses, and redacts private input", () => {
+  expect(restorationEvidence(identity, live, undefined).reason).toBe("live_entries");
+
+  const missingNoPrior = restorationEvidence(identity, missing, undefined);
+  expect(missingNoPrior.reason).toBe("missing_ledger");
+  expect(missingNoPrior.diagnostic).toEqual({
+    reason: "missing_ledger",
+    expiredWitnesses: [],
+    missingCount: 1,
+    expiredCount: 0,
+  });
+
+  // Controlled ledger progression: not yet expired at 120, then witnessed expiry at 121.
+  const notYetExpired = restorationEvidence(identity, { ...missing, ledger: 120 }, prior);
+  expect(notYetExpired.reason).toBe("missing_ledger");
+  expect(notYetExpired.allMissingKeysHaveExpiryWitnesses).toBe(false);
+  expect(notYetExpired.diagnostic.expiredWitnesses).toEqual([]);
+
+  const expired = restorationEvidence(identity, missing, prior);
+  expect(expired.reason).toBe("witnessed_expiry");
+  expect(expired.diagnostic).toEqual({
+    reason: "witnessed_expiry",
+    expiredWitnesses: [{ key: "instance-a", observedLiveLedger: 100, liveUntilLedger: 120 }],
+    missingCount: 1,
+    expiredCount: 1,
+  });
+
+  // Profile mismatch redacts private/untrusted prior values.
+  const privatePrior = { ...prior, profileHash: "secret-profile-hash-value", privateNote: "secret-token" };
+  const mismatch = restorationEvidence(identity, missing, privatePrior);
+  expect(mismatch.reason).toBe("profile_mismatch");
+  expect(mismatch.allMissingKeysHaveExpiryWitnesses).toBe(false);
+  expect(mismatch.diagnostic.expiredWitnesses).toEqual([]);
+  expect(JSON.stringify(mismatch)).not.toContain("secret-profile-hash-value");
+  expect(JSON.stringify(mismatch)).not.toContain("secret-token");
+
+  // Ledger rollback is classified as missing_ledger and cannot complete restoration.
+  const rollback = restorationEvidence(identity, { ...missing, ledger: 90 }, prior);
+  expect(rollback.reason).toBe("missing_ledger");
+  expect(rollback.allMissingKeysHaveExpiryWitnesses).toBe(false);
+});

@@ -13,6 +13,18 @@ const witnessSchema = z.object({
   key: z.string(), observedLiveLedger: ledgerSchema, liveUntilLedger: ledgerSchema,
 });
 export type RestorationIdentity = z.infer<typeof identitySchema>;
+export type RestorationWitness = z.infer<typeof witnessSchema>;
+export type RestorationDiagnosticReason =
+  | "missing_ledger"
+  | "profile_mismatch"
+  | "witnessed_expiry"
+  | "live_entries";
+export interface RestorationDiagnostic {
+  reason: RestorationDiagnosticReason;
+  expiredWitnesses: RestorationWitness[];
+  missingCount: number;
+  expiredCount: number;
+}
 export interface RestorationSnapshot {
   ledger: number;
   entries: { key: string; status: string; liveUntilLedger: number | null }[];
@@ -53,32 +65,67 @@ export function restorationEvidence(
   snapshot: RestorationSnapshot,
   prior: unknown,
 ) {
+  const validIdentity = identitySchema.parse(identity);
+  const validSnapshot = snapshotSchema.parse(snapshot);
   const parsed = identitySchema.extend({ expiryWitnesses: z.array(witnessSchema) }).safeParse(prior);
-  const witnesses = new Map<string, z.infer<typeof witnessSchema>>();
-  if (parsed.success && Object.keys(identity).every((key) =>
-    identity[key as keyof RestorationIdentity] === parsed.data[key as keyof RestorationIdentity],
-  ) && parsed.data.expiryWitnesses.every((w) => w.observedLiveLedger <= snapshot.ledger)) {
+  const identityMatches =
+    parsed.success &&
+    Object.keys(validIdentity).every(
+      (key) => validIdentity[key as keyof RestorationIdentity] === parsed.data[key as keyof RestorationIdentity],
+    );
+  const monotonicLedger =
+    parsed.success &&
+    parsed.data.expiryWitnesses.every((w) => w.observedLiveLedger <= validSnapshot.ledger);
+
+  const witnesses = new Map<string, RestorationWitness>();
+  if (parsed.success && identityMatches && monotonicLedger) {
     for (const witness of parsed.data.expiryWitnesses) witnesses.set(witness.key, witness);
   }
-  const currentKeys = new Set(snapshot.entries.map((e) => e.key));
+  const currentKeys = new Set(validSnapshot.entries.map((e) => e.key));
   for (const key of witnesses.keys()) if (!currentKeys.has(key)) witnesses.delete(key);
-  for (const entry of snapshot.entries) {
+  for (const entry of validSnapshot.entries) {
     if (entry.status === "live" && entry.liveUntilLedger !== null &&
-        Number.isSafeInteger(entry.liveUntilLedger) && entry.liveUntilLedger >= snapshot.ledger) {
+        Number.isSafeInteger(entry.liveUntilLedger) && entry.liveUntilLedger >= validSnapshot.ledger) {
       witnesses.set(entry.key, {
-        key: entry.key, observedLiveLedger: snapshot.ledger, liveUntilLedger: entry.liveUntilLedger,
+        key: entry.key, observedLiveLedger: validSnapshot.ledger, liveUntilLedger: entry.liveUntilLedger,
       });
     }
   }
-  const missing = snapshot.entries.filter((e) => e.status !== "live");
-  const expiredKeys = missing.filter((entry) => {
+  const missing = validSnapshot.entries.filter((e) => e.status !== "live");
+  const expiredWitnesses = missing.flatMap((entry) => {
     const witness = witnesses.get(entry.key);
     return witness && witness.observedLiveLedger <= witness.liveUntilLedger &&
-      snapshot.ledger > witness.liveUntilLedger;
-  }).map((e) => e.key);
+      validSnapshot.ledger > witness.liveUntilLedger
+      ? [witness]
+      : [];
+  });
+  const expiredKeys = expiredWitnesses.map((w) => w.key);
+  const allMissingKeysHaveExpiryWitnesses =
+    missing.length > 0 && missing.length === expiredKeys.length;
+
+  let reason: RestorationDiagnosticReason;
+  if (parsed.success && !identityMatches) {
+    reason = "profile_mismatch";
+  } else if (missing.length === 0) {
+    reason = "live_entries";
+  } else if (allMissingKeysHaveExpiryWitnesses) {
+    reason = "witnessed_expiry";
+  } else {
+    reason = "missing_ledger";
+  }
+
+  const diagnostic: RestorationDiagnostic = {
+    reason,
+    expiredWitnesses,
+    missingCount: missing.length,
+    expiredCount: expiredKeys.length,
+  };
+
   return {
     expiryWitnesses: [...witnesses.values()],
     expiredKeys,
-    allMissingKeysHaveExpiryWitnesses: missing.length > 0 && missing.length === expiredKeys.length,
+    allMissingKeysHaveExpiryWitnesses,
+    reason,
+    diagnostic,
   };
 }

@@ -741,5 +741,8 @@ export async function transactionObservation(
     state: r.status === "SUCCESS" ? "succeeded" : "failed",
     ledger: r.ledger,
     actualFee: r.resultXdr.feeCharged.toString(),
+    ...(r.status === "SUCCESS"
+      ? { provenance: "confirmed-without-receipt" as const }
+      : {}),
   };
 }

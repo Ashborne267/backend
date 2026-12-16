@@ -31,14 +31,60 @@ import {
   validateBundle,
   type DeploymentBundle,
 } from "../src/index.js";
+import {
+  compareRouteCoverage,
+  type PublicEvidenceInput,
+  type PublicEvidenceRow,
+} from "../src/route-coverage.js";
 const root = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
-const privateDir = resolve(root, ".tooling/testnet/position-routes");
-await mkdir(privateDir, { recursive: true, mode: 0o700 });
 const evidencePath = resolve(
   root,
   "contracts/evidence/testnet-position-routes.json",
 );
 const registryPath = resolve(root, "backend/sdk/deployments/index.json");
+
+function argValue(flag: string): string | undefined {
+  const index = process.argv.indexOf(flag);
+  return index >= 0 ? process.argv[index + 1] : undefined;
+}
+
+const compareMode =
+  process.argv.includes("--compare-coverage") ||
+  process.argv.includes("--fixture");
+
+if (compareMode) {
+  const fixturePath = argValue("--fixture");
+  let routesRaw: unknown[];
+  let evidenceRaw: PublicEvidenceInput | PublicEvidenceRow[];
+  if (fixturePath) {
+    const fixture = JSON.parse(await readFile(fixturePath, "utf8")) as {
+      routes: unknown[];
+      evidence: PublicEvidenceInput | PublicEvidenceRow[];
+    };
+    routesRaw = fixture.routes;
+    evidenceRaw = fixture.evidence;
+  } else {
+    const regFile = argValue("--registry") ?? registryPath;
+    const evFile = argValue("--evidence") ?? evidencePath;
+    routesRaw = JSON.parse(await readFile(regFile, "utf8")) as unknown[];
+    evidenceRaw = JSON.parse(await readFile(evFile, "utf8")) as
+      | PublicEvidenceInput
+      | PublicEvidenceRow[];
+  }
+  const routes = routesRaw.map((b) => bundleSchema.parse(b));
+  const report = compareRouteCoverage(routes, evidenceRaw);
+  console.log(JSON.stringify(report, null, 2));
+  if (!report.ok) {
+    console.error(
+      `MISSING COVERAGE: ${report.missingRoutes.length} missing, ${report.mismatchedRoutes.length} mismatched`,
+    );
+    process.exitCode = 1;
+  }
+  process.exit();
+}
+
+const privateDir = resolve(root, ".tooling/testnet/position-routes");
+await mkdir(privateDir, { recursive: true, mode: 0o700 });
 const registry = (
   JSON.parse(await readFile(registryPath, "utf8")) as unknown[]
 ).map((b) => bundleSchema.parse(b));

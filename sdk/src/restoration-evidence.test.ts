@@ -1,5 +1,9 @@
 import { expect, it } from "vitest";
-import { restorationEvidence, verifyRestorationAttempt } from "./restoration-evidence.js";
+import {
+  reconcileProviderObservations,
+  restorationEvidence,
+  verifyRestorationAttempt,
+} from "./restoration-evidence.js";
 import { Transaction, xdr } from "@stellar/stellar-sdk";
 import { restorationKeys, type SetupReview } from "./live.js";
 import { digest } from "./codec.js";
@@ -75,4 +79,70 @@ it("resumes only the exact signed restoration with matching identity and expired
     { ...attempt, evidence: { ...evidence, expiryWitnesses: [] } },
     { ...attempt, evidence: { ...evidence, before: { ledger: 121, entries: [{ key: "unrelated", status: "missing", liveUntilLedger: null }] }, expiryWitnesses: [{ key: "unrelated", observedLiveLedger: 100, liveUntilLedger: 120 }] } },
   ]) expect(() => verifyRestorationAttempt(changed, bundle)).toThrow();
+});
+
+it("records supported ledger windows, separates provider disagreements, and stays inconclusive without agreement", () => {
+  const agreed = reconcileProviderObservations([
+    {
+      provider: "rpc-primary",
+      status: "ok",
+      ledgerWindow: { earliestLedger: 90, latestLedger: 121 },
+      snapshot: missing,
+    },
+    {
+      provider: "rpc-secondary",
+      status: "ok",
+      ledgerWindow: { earliestLedger: 95, latestLedger: 121 },
+      snapshot: missing,
+    },
+  ]);
+  expect(agreed.agreement).toBe("agreed");
+  expect(agreed.inconclusive).toBe(false);
+  expect(agreed.providerDisagreements).toEqual([]);
+  expect(agreed.providerObservations.map((o) => o.ledgerWindow)).toEqual([
+    { earliestLedger: 90, latestLedger: 121 },
+    { earliestLedger: 95, latestLedger: 121 },
+  ]);
+
+  const disagreed = reconcileProviderObservations([
+    {
+      provider: "rpc-primary",
+      status: "ok",
+      ledgerWindow: { earliestLedger: 90, latestLedger: 121 },
+      snapshot: missing,
+    },
+    {
+      provider: "rpc-secondary",
+      status: "ok",
+      ledgerWindow: { earliestLedger: 90, latestLedger: 121 },
+      snapshot: {
+        ledger: 121,
+        entries: [{ key: "instance-a", status: "live", liveUntilLedger: 150 }],
+      },
+    },
+  ]);
+  expect(disagreed.agreement).toBe("disagreed");
+  expect(disagreed.inconclusive).toBe(true);
+  expect(disagreed.inconclusiveReason).toBe("provider_disagreement");
+  expect(disagreed.providerDisagreements).toHaveLength(1);
+  expect(disagreed.providerDisagreements[0]!.reason).toBe("status_mismatch");
+
+  const unavailable = reconcileProviderObservations([
+    {
+      provider: "rpc-primary",
+      status: "ok",
+      ledgerWindow: { earliestLedger: 90, latestLedger: 121 },
+      snapshot: missing,
+    },
+    {
+      provider: "rpc-secondary",
+      status: "unreachable",
+      ledgerWindow: { earliestLedger: null, latestLedger: null },
+      error: "timeout",
+    },
+  ]);
+  expect(unavailable.agreement).toBe("unavailable");
+  expect(unavailable.inconclusive).toBe(true);
+  expect(unavailable.inconclusiveReason).toBe("no_provider_agreement");
+  expect(unavailable.providerDisagreements).toEqual([]);
 });

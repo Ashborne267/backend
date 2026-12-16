@@ -41,3 +41,14 @@ vault adoption, strategy-aware execution, measured unattended watch cadence,
 true cold restoration, independent review and mainnet remain further gates.
 The [cross-repository change ledger](https://github.com/Mierkhat/frontend/blob/main/docs/RESUBMISSION.md)
 separates completed implementation from those dependencies.
+
+## Evidence glossary
+
+Reviewers should treat the following four evidence types as distinct and match each claim to its current artifact:
+
+| Evidence type | What it proves | Non-claims | Current artifact |
+| --- | --- | --- | --- |
+| **Simulation** | Unsigned preflight quote, readiness, migration estimate, or guard review generated against current ledger state. | Does not submit a transaction, reserve liquidity, or guarantee future execution. | [`prepareExit`](../sdk/src/rpc.ts), [`planning.ts`](../sdk/src/planning.ts), [`saveReview`](../src/store.ts#L99-L119), [API reference](API.md#withdrawal-planning-migration-quote-and-watch-fields) |
+| **Accepted submission** | Verified signed envelope durably persisted in PostgreSQL before worker dispatch (`202` / tracking state). | Does not prove ledger inclusion or a committed contract outcome. | [`/v1/exit/submit` & `/v1/setup/submit`](../src/app.ts), [`001_initial.sql`](../migrations/001_initial.sql), [`store.integration.ts`](../test/store.integration.ts) |
+| **Committed receipt** | Terminal guard or migration outcome verified from Soroban RPC return metadata and persisted via compare-and-set. | Cannot be fabricated from Horizon-only status or downgraded once committed. | [`reconcileOne`](../src/worker.ts), [`decodeKnownReceipt`](API.md#vault-and-output-selection), [`store.integration.ts`](../test/store.integration.ts) |
+| **Archival observation** | Historical transaction confirmation from Horizon (`horizon-testnet.stellar.org`) when RPC lacks retention or return metadata (`SUCCESS_AWAITING_RECEIPT` while recent, or receipt-less confirmation once outside RPC retention). | Does not invent receipt amounts or substitute for verified guard return metadata. | [`sdk/src/rpc.ts`](../sdk/src/rpc.ts#L533-L605), [`src/worker.ts`](../src/worker.ts#L45), [Architecture](ARCHITECTURE.md#identity-and-recovery) |

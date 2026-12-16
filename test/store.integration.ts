@@ -51,8 +51,20 @@ beforeAll(async () => {
     max: 5,
   }));
   store = new Store(pool, randomBytes(32));
-  await store.migrate();
-  await store.migrate();
+  const firstRun = await store.migrate();
+  expect(firstRun.map((e) => [e.migrationId, e.status])).toEqual([
+    ["001_initial.sql", "applied"],
+    ["002_setup_jobs.sql", "applied"],
+    ["003_restore_jobs.sql", "applied"],
+    ["004_withdrawal_watches.sql", "applied"],
+  ]);
+  const secondRun = await store.migrate();
+  expect(secondRun.map((e) => [e.migrationId, e.status])).toEqual([
+    ["001_initial.sql", "already_applied"],
+    ["002_setup_jobs.sql", "already_applied"],
+    ["003_restore_jobs.sql", "already_applied"],
+    ["004_withdrawal_watches.sql", "already_applied"],
+  ]);
 });
 afterAll(async () => {
   if (pool) await closePool(pool);

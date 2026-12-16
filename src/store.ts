@@ -14,6 +14,14 @@ import type {
   SignedAttempt,
 } from "@mierkhat/sdk";
 export class Conflict extends Error {}
+export type MigrationStatus = "already_applied" | "applied" | "failed";
+export type MigrationEvent = {
+  event: "migration";
+  migrationId: string;
+  status: MigrationStatus;
+  durationMs: number;
+  errorCode?: string;
+};
 export type AttemptRow = {
   environment: Environment;
   tx_hash: string;
@@ -58,8 +66,15 @@ export class Store {
       decipher.final(),
     ]).toString("utf8");
   }
-  async migrate(): Promise<void> {
+  async migrate(options?: {
+    onEvent?: (event: MigrationEvent) => void;
+  }): Promise<MigrationEvent[]> {
     const client = await this.pool.connect();
+    const events: MigrationEvent[] = [];
+    const emit = (event: MigrationEvent) => {
+      events.push(event);
+      options?.onEvent?.(event);
+    };
     try {
       await client.query("SELECT pg_advisory_lock(742813)");
       await client.query(
@@ -69,28 +84,66 @@ export class Store {
       for (const name of (await readdir(dir))
         .filter((n) => n.endsWith(".sql"))
         .sort()) {
-        if (
-          (
-            await client.query(
-              "SELECT 1 FROM schema_migrations WHERE version=$1",
-              [name],
-            )
-          ).rowCount
-        )
-          continue;
-        await client.query("BEGIN");
+        const started = performance.now();
+        const durationMs = () =>
+          Math.max(0, Math.round((performance.now() - started) * 100) / 100);
         try {
-          await client.query(await readFile(new URL(name, dir), "utf8"));
-          await client.query(
-            "INSERT INTO schema_migrations(version) VALUES($1)",
-            [name],
-          );
-          await client.query("COMMIT");
+          if (
+            (
+              await client.query(
+                "SELECT 1 FROM schema_migrations WHERE version=$1",
+                [name],
+              )
+            ).rowCount
+          ) {
+            emit({
+              event: "migration",
+              migrationId: name,
+              status: "already_applied",
+              durationMs: durationMs(),
+            });
+            continue;
+          }
+          await client.query("BEGIN");
+          try {
+            await client.query(await readFile(new URL(name, dir), "utf8"));
+            await client.query(
+              "INSERT INTO schema_migrations(version) VALUES($1)",
+              [name],
+            );
+            await client.query("COMMIT");
+            emit({
+              event: "migration",
+              migrationId: name,
+              status: "applied",
+              durationMs: durationMs(),
+            });
+          } catch (e) {
+            await client.query("ROLLBACK");
+            throw e;
+          }
         } catch (e) {
-          await client.query("ROLLBACK");
+          const rawCode =
+            typeof e === "object" && e !== null && "code" in e
+              ? e.code
+              : undefined;
+          const errorCode =
+            typeof rawCode === "string" && /^[A-Z0-9_]{1,40}$/i.test(rawCode)
+              ? rawCode
+              : e instanceof Error && /^[A-Za-z0-9_]{1,40}$/.test(e.name)
+                ? e.name
+                : "MIGRATION_ERROR";
+          emit({
+            event: "migration",
+            migrationId: name,
+            status: "failed",
+            durationMs: durationMs(),
+            errorCode,
+          });
           throw e;
         }
       }
+      return events;
     } finally {
       await client.query("SELECT pg_advisory_unlock(742813)");
       client.release();

@@ -3,6 +3,8 @@ import { Keypair } from "@stellar/stellar-sdk";
 import {
   prunePendingRecords,
   readPendingRecords,
+  listRecoveryRecords,
+  diagnoseRecoveryStorage,
   rememberPending,
   rememberObservation,
   recoveryKey,
@@ -218,4 +220,131 @@ it("prunes one old entry alongside a current pending pointer without removing an
     expect(raw).not.toContain("signedXdr");
     expect(raw).not.toContain("AAAA");
   }
+});
+
+it("reports empty, blocked, partial, and ok storage diagnostics without exposing stored content or removing healthy pointers", () => {
+  const empty = storage();
+  expect(diagnoseRecoveryStorage(empty)).toEqual({
+    status: "empty",
+    records: [],
+    healthyCount: 0,
+    unreadableCount: 0,
+    blocked: false,
+  });
+
+  const blocked = {
+    get length(): number {
+      throw new Error("SecurityError: storage denied");
+    },
+    key: () => null,
+    getItem: () => null,
+  };
+  expect(diagnoseRecoveryStorage(blocked)).toEqual({
+    status: "blocked",
+    records: [],
+    healthyCount: 0,
+    unreadableCount: 0,
+    blocked: true,
+  });
+
+  const blockedGetItem = {
+    length: 1,
+    key: () => recoveryKey(pointer),
+    getItem: () => {
+      throw new Error("SecurityError: getItem denied");
+    },
+  };
+  expect(diagnoseRecoveryStorage(blockedGetItem).status).toBe("blocked");
+
+  const partial = storage();
+  expect(rememberPending(pointer, partial)).toBe(true);
+  const signedBytes = "AAAA_SECRET_SIGNED_BYTES";
+  partial.setItem("mierkhat.pending.testnet.corrupt", "{bad-json");
+  partial.setItem(
+    `mierkhat.pending.testnet.${"aa".repeat(32)}`,
+    JSON.stringify({ ...pointer, hash: "aa".repeat(32), signedXdr: signedBytes }),
+  );
+  partial.setItem("mierkhat.pending.testnet.spoof", JSON.stringify(pointer));
+
+  const diag = diagnoseRecoveryStorage(partial);
+  expect(diag.status).toBe("partial");
+  expect(diag.blocked).toBe(false);
+  expect(diag.healthyCount).toBe(1);
+  expect(diag.unreadableCount).toBe(3);
+  expect(diag.records).toEqual([pointer]);
+  expect(JSON.stringify(diag)).not.toContain(signedBytes);
+  expect(JSON.stringify(diag)).not.toContain("bad-json");
+  expect(partial.getItem(recoveryKey(pointer))).toBe(JSON.stringify(pointer));
+
+  const healthy = storage();
+  expect(rememberPending(pointer, healthy)).toBe(true);
+  expect(diagnoseRecoveryStorage(healthy)).toEqual({
+    status: "ok",
+    records: [pointer],
+    healthyCount: 1,
+    unreadableCount: 0,
+    blocked: false,
+  });
+});
+
+it("lists read-only recovery records scoped to an environment with ordering and mixed corrupt entries", () => {
+  const s = storage();
+  const testnetOlder = {
+    ...pointer,
+    environment: "testnet" as const,
+    hash: "11".repeat(32),
+    createdAt: "2026-10-27T09:00:00.000Z",
+  };
+  const testnetNewer = {
+    ...pointer,
+    environment: "testnet" as const,
+    hash: "22".repeat(32),
+    createdAt: "2026-10-27T11:00:00.000Z",
+  };
+  const testnetTerminal = {
+    ...pointer,
+    environment: "testnet" as const,
+    hash: "33".repeat(32),
+    createdAt: "2026-10-27T12:00:00.000Z",
+    state: "succeeded" as const,
+    terminal: true,
+  };
+  const localRecord = {
+    ...pointer,
+    environment: "local" as const,
+    hash: "44".repeat(32),
+    createdAt: "2026-10-27T10:30:00.000Z",
+  };
+
+  expect(rememberPending(testnetOlder, s)).toBe(true);
+  expect(rememberPending(testnetNewer, s)).toBe(true);
+  expect(rememberPending(testnetTerminal, s)).toBe(true);
+  expect(rememberPending(localRecord, s)).toBe(true);
+
+  const signedBytes = "SECRET_SIGNED_PAYLOAD";
+  s.setItem("mierkhat.pending.testnet.corrupt", "{");
+  s.setItem(
+    `mierkhat.pending.testnet.${"55".repeat(32)}`,
+    JSON.stringify({ ...testnetOlder, hash: "55".repeat(32), signedXdr: signedBytes }),
+  );
+  s.setItem("mierkhat.pending.local.corrupt", "not-json");
+
+  const testnetList = listRecoveryRecords(s, "testnet");
+  expect(Object.isFrozen(testnetList)).toBe(true);
+  expect(Object.isFrozen(testnetList[0])).toBe(true);
+  expect(testnetList).toEqual([testnetNewer, testnetOlder, testnetTerminal]);
+  expect(JSON.stringify(testnetList)).not.toContain(signedBytes);
+
+  const localList = listRecoveryRecords(s, "local");
+  expect(localList).toEqual([localRecord]);
+
+  expect(readPendingRecords(s, "testnet")).toEqual([
+    testnetNewer,
+    testnetOlder,
+    testnetTerminal,
+  ]);
+  // Other environment records remain retained in storage.
+  expect(s.getItem(recoveryKey(localRecord))).toBe(JSON.stringify(localRecord));
+  expect(diagnoseRecoveryStorage(s, "testnet").unreadableCount).toBe(2);
+  expect(diagnoseRecoveryStorage(s, "local").unreadableCount).toBe(1);
 });

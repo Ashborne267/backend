@@ -75,12 +75,46 @@ export interface WithdrawalReadiness {
 function reason(error: unknown): string {
   return error instanceof MierkhatError ? error.code : "ReadUnavailable";
 }
+function abortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  return new DOMException(
+    typeof signal.reason === "string" && signal.reason
+      ? signal.reason
+      : "The operation was aborted.",
+    "AbortError",
+  );
+}
+async function awaitCancelable<T>(
+  work: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) {
+    work.catch(() => {});
+    throw abortError(signal);
+  }
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(abortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([work, aborted]);
+  } catch (error) {
+    work.catch(() => {});
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
 export async function withdrawalReadiness(
   b: DeploymentBundle,
   s: rpc.Server,
   owner: string,
   bps = 50,
+  signal?: AbortSignal,
 ): Promise<WithdrawalReadiness> {
+  if (signal?.aborted) throw abortError(signal);
   assert(!b.migration, "WithdrawalRoute");
   const base: WithdrawalReadiness = {
     owner,
@@ -93,8 +127,9 @@ export async function withdrawalReadiness(
     testedCandidates: 0,
   };
   try {
-    const account = await accountState(b, s, owner);
-    const ledger = await latestLedger(s);
+    const account = await awaitCancelable(accountState(b, s, owner), signal);
+    if (signal?.aborted) throw abortError(signal);
+    const ledger = await awaitCancelable(latestLedger(s), signal);
     Object.assign(base, {
       observedLedger: ledger.sequence,
       observedAt: ledger.timestamp,
@@ -106,14 +141,23 @@ export async function withdrawalReadiness(
       return { ...base, status: "empty", reason: "NoShares" };
     if (account.tokens.some((t) => !t.trusted))
       return { ...base, status: "setup", reason: "TrustlineRequired" };
-    await loadDeployment(b, s, owner);
+    if (signal?.aborted) throw abortError(signal);
+    await awaitCancelable(loadDeployment(b, s, owner), signal);
     let candidate = BigInt(account.sharesRaw);
     for (let n = 0; n < 4 && candidate > 0n; n++, candidate /= 2n) {
+      if (signal?.aborted) throw abortError(signal);
       base.testedCandidates++;
       try {
-        const q = await quoteExit(b, s, owner, candidate.toString(), true);
+        const q = await awaitCancelable(
+          quoteExit(b, s, owner, candidate.toString(), true),
+          signal,
+        );
+        if (signal?.aborted) throw abortError(signal);
         const draft = draftForQuote(b, owner, q, bps);
-        const review = await prepareExit(draft, b, s, true);
+        const review = await awaitCancelable(
+          prepareExit(draft, b, s, true),
+          signal,
+        );
         return {
           ...base,
           status: n === 0 ? "full" : "partial",
@@ -127,6 +171,7 @@ export async function withdrawalReadiness(
           quote: q,
         };
       } catch (e) {
+        if (signal?.aborted) throw abortError(signal);
         const code = reason(e);
         base.reason = code;
         // Service/configuration errors are not evidence that funds are inaccessible.
@@ -140,6 +185,7 @@ export async function withdrawalReadiness(
     }
     return { ...base, status: "blocked", reason: "NoCandidateTested" };
   } catch (e) {
+    if (signal?.aborted) throw abortError(signal);
     return { ...base, status: "unknown", reason: reason(e) };
   }
 }

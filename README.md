@@ -70,16 +70,21 @@ The server reads `.env` and serializes migrations with an advisory lock. See [op
 ```sh
 pnpm build
 pnpm typecheck
+pnpm typecheck:api
 pnpm typecheck:scripts
 pnpm --filter @mierkhat/sdk typecheck
 pnpm --filter @mierkhat/sdk typecheck:scripts
-pnpm test                         # 4 provider tests
-pnpm --filter @mierkhat/sdk test   # 37 SDK tests
-pnpm test:integration             # 16 real PostgreSQL tests
+pnpm test
+pnpm --filter @mierkhat/sdk test
+pnpm test:integration
 pnpm --filter @mierkhat/sdk check:deployments
 ```
 
-Integration tests create a temporary real PostgreSQL cluster with a random password, then remove it. They cover encrypted bytes, deduplication, idempotency conflicts, worker leases, terminal updates, expiry, route selection and receipt enrichment. They do not broadcast transactions. Actual testnet acceptance has separate [integration instructions](docs/INTEGRATION.md).
+- **Backend unit suite** ([`vitest.config.ts`](vitest.config.ts), [`src/`](src/)): proves provider failover, scheduled job serialization/authorization, pool shutdown cleanup, hosted [`api/index.js`](api/index.js) route dispatch without a network listener, and deterministic synthetic queue batch generation.
+- **SDK suite** ([`sdk/vitest.config.ts`](sdk/vitest.config.ts), [`sdk/src/`](sdk/src/)): proves transaction preparation, signed envelope verification and mutation rejection, route planning, recovery reconciliation, restoration evidence validation, and RPC/Horizon response parsing.
+- **PostgreSQL integration suite** ([`vitest.integration.config.ts`](vitest.integration.config.ts), [`test/store.integration.ts`](test/store.integration.ts)): creates a temporary real PostgreSQL cluster with a random password, then removes it. Proves encrypted payload sealing/expiry, deduplication, idempotency and envelope conflicts, worker lease exclusivity, terminal CAS, receipt enrichment, setup jobs, withdrawal watches, hosted adapter HTTP handling, and synthetic queue claim behavior without broadcasting transactions.
+- **Deployment registry check** ([`sdk/scripts/check-deployments.ts`](sdk/scripts/check-deployments.ts)): validates [`sdk/deployments/index.json`](sdk/deployments/index.json).
+- **Live testnet acceptance**: separate from local automated suites and requires sibling checkouts and dedicated testnet credentials; see [integration instructions](docs/INTEGRATION.md) (`sdk/scripts/testnet-fixture.ts`, `sdk/scripts/testnet-journey.ts`, `scripts/testnet-crash.ts`, `scripts/testnet-recovery-matrix.ts`, and `sdk/scripts/check-testnet-restoration.ts`).
 
 ## Repository layout
 

@@ -17,6 +17,10 @@ import registry from "../sdk/deployments/index.json" with { type: "json" };
 import { WatchService } from "../src/watches.js";
 import { Providers } from "../src/providers.js";
 import { closePool, trackPool } from "../src/close-pool.js";
+import {
+  buildSyntheticQueueBatch,
+  insertSyntheticQueueBatch,
+} from "../src/synthetic-queue.js";
 let postgres: EmbeddedPostgres, pool: Pool, store: Store, directory: string;
 beforeAll(async () => {
   directory = await mkdtemp(join(tmpdir(), "mierkhat-pg-"));
@@ -679,4 +683,36 @@ describe("durable private withdrawal watches", () => {
     expect(await s.claim()).toBeUndefined();
     await s.prune();
   });
+});
+
+it("claims only synthetic pending records from a mixed queue latency batch without user transaction bytes", async () => {
+  const batch = buildSyntheticQueueBatch({
+    seed: "integration-bench-v1",
+    total: 40,
+    pendingCount: 12,
+  });
+  const summary = await insertSyntheticQueueBatch(store, batch);
+  expect(summary).toEqual({ inserted: 40, pending: 12, terminal: 28 });
+
+  const workerId = randomUUID();
+  const claimedHashes: string[] = [];
+  const startNs = process.hrtime.bigint();
+  while (true) {
+    const claimed = await store.claim(workerId);
+    if (!claimed) break;
+    claimedHashes.push(claimed.tx_hash);
+    expect(["recorded", "pending", "unknown"]).toContain(claimed.state);
+    expect(claimed.encrypted).toBeTruthy();
+    expect(
+      store.unseal(
+        claimed.encrypted!,
+        `${claimed.environment}:${claimed.tx_hash}`,
+      ),
+    ).toMatch(/^synthetic-benchmark:integration-bench-v1:/);
+  }
+  const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+
+  expect(claimedHashes).toHaveLength(12);
+  expect(new Set(claimedHashes).size).toBe(12);
+  expect(elapsedMs).toBeGreaterThan(0);
 });

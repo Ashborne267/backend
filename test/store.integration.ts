@@ -679,4 +679,99 @@ describe("durable private withdrawal watches", () => {
     expect(await s.claim()).toBeUndefined();
     await s.prune();
   });
+  it("exposes read-only aggregate watch summary without identifiers, amounts, or capabilities", async () => {
+    const { service: s, b } = service();
+    const owner = sdkFixture().draft.intent.owner;
+    const now = new Date("2026-12-17T00:10:00.000Z");
+    expect(await s.summary(now)).toEqual({
+      total: 0,
+      counts: { pending: 0, met: 0, unmet: 0, unknown: 0 },
+      expired: 0,
+      lastEvaluationAgeSeconds: null,
+    });
+
+    const ids = [
+      randomUUID(),
+      randomUUID(),
+      randomUUID(),
+      randomUUID(),
+      randomUUID(),
+    ];
+    const syntheticHashes = ids.map((_, idx) => `${idx}`.repeat(64));
+    const activeExpiry = new Date(now.getTime() + 3600_000);
+    const expiredExpiry = new Date(now.getTime() - 1000);
+    const observations = [
+      null,
+      {
+        state: "met",
+        checkedAt: new Date(now.getTime() - 120_000).toISOString(),
+        reason: "FullFlowTested",
+        estimatedRaw: "999999",
+      },
+      {
+        state: "unmet",
+        checkedAt: new Date(now.getTime() - 30_000).toISOString(),
+        reason: "BelowMinimum",
+        estimatedRaw: "12345",
+      },
+      {
+        state: "unknown",
+        checkedAt: new Date(now.getTime() - 90_000).toISOString(),
+        reason: "ReadUnavailable",
+      },
+      {
+        state: "met",
+        checkedAt: new Date(now.getTime() - 300_000).toISOString(),
+        reason: "FullFlowTested",
+      },
+    ];
+    for (let i = 0; i < ids.length; i++) {
+      await pool.query(
+        `INSERT INTO withdrawal_watches(id,capability_hash,owner,epoch,kind,shares_raw,minimum_raw,movement_bps,expires_at,observation)
+         VALUES($1,$2,$3,$4,'exit','777777','555555',50,$5,$6)`,
+        [
+          ids[i],
+          syntheticHashes[i],
+          owner,
+          b.epoch,
+          i === 4 ? expiredExpiry : activeExpiry,
+          observations[i],
+        ],
+      );
+    }
+
+    const summary = await s.summary(now);
+    expect(summary).toEqual({
+      total: 4,
+      counts: { pending: 1, met: 1, unmet: 1, unknown: 1 },
+      expired: 1,
+      lastEvaluationAgeSeconds: 30,
+    });
+    const serialized = JSON.stringify(summary);
+    for (const id of ids) expect(serialized).not.toContain(id);
+    for (const h of syntheticHashes) expect(serialized).not.toContain(h);
+    expect(serialized).not.toContain(owner);
+    expect(serialized).not.toContain("777777");
+    expect(serialized).not.toContain("555555");
+    expect(serialized).not.toContain("999999");
+
+    const app = await createApp({
+      store,
+      providers: new Providers({}, {}),
+      bundles: [b],
+      origins: ["http://localhost:5173"],
+    });
+    const res = await app.inject({ method: "GET", url: "/v1/watches/summary" });
+    expect(res.statusCode).toBe(200);
+    const httpBody = res.json();
+    expect(httpBody.total).toBe(4);
+    expect(httpBody.counts).toEqual({ pending: 1, met: 1, unmet: 1, unknown: 1 });
+    expect(typeof httpBody.lastEvaluationAgeSeconds).toBe("number");
+    await app.close();
+
+    await s.prune();
+    const afterPrune = await s.summary(now);
+    expect(afterPrune.expired).toBe(0);
+    expect(afterPrune.total).toBe(4);
+  });
 });

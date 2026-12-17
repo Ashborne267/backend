@@ -7,7 +7,13 @@ import {
   xdr,
 } from "@stellar/stellar-sdk";
 import { ExitController } from "./controller.js";
-import { formatAmount, I128_MAX, parseAmount, rawAmount } from "./amount.js";
+import {
+  formatAmount,
+  I128_MAX,
+  parseAmount,
+  parseDisplayAmount,
+  rawAmount,
+} from "./amount.js";
 import {
   digest,
   hex,
@@ -41,6 +47,29 @@ describe("R16 amounts", () => {
   it("bounds raw integers", () => {
     expect(() => rawAmount((I128_MAX + 1n).toString())).toThrow();
     expect(() => rawAmount(" 1")).toThrow();
+  });
+  it("supports zero-capable read-only display parsing without changing parseAmount", () => {
+    expect(parseDisplayAmount("0", 7)).toBe("0");
+    expect(BigInt(parseDisplayAmount("0.0000000", 7))).toBe(0n);
+    expect(parseDisplayAmount("0", 0)).toBe("0");
+    expect(parseDisplayAmount("900719925.4740993", 7)).toBe("9007199254740993");
+    expect(BigInt(parseDisplayAmount("900719925.4740993", 7))).toBe(
+      9007199254740993n,
+    );
+    expect(parseDisplayAmount("0.0000001", 7)).toBe("1");
+    expect(BigInt(parseDisplayAmount(formatAmount(I128_MAX.toString(), 7), 7))).toBe(
+      I128_MAX,
+    );
+    expect(() => parseAmount("0", 7)).toThrow("Zero");
+    expect(() => parseAmount("0.00", 7)).toThrow("Zero");
+    expect(() => parseDisplayAmount("0.00000001", 7)).toThrow("Precision");
+    expect(() => parseDisplayAmount("0.0", 0)).toThrow("Precision");
+    for (const bad of ["1,000", "0,00", "1_000", "1 000", "1.000,50", "-0"]) {
+      expect(() => parseDisplayAmount(bad, 7)).toThrow("BadAmount");
+    }
+    expect(() =>
+      parseDisplayAmount(formatAmount((I128_MAX + 1n).toString(), 7), 7),
+    ).toThrow();
   });
 });
 describe("R03/R15 envelope policy", () => {

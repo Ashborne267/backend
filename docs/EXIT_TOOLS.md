@@ -18,6 +18,7 @@ All quantities are integer strings in their exact token/share units; no floating
 | `POST /v1/watches/{id}/seen`     | `notification` UUID                                                    | Mark notification read                                                                      |
 | `POST /v1/watches/{id}/rearm`    | Empty object                                                           | Explicitly request another eligibility notification                                         |
 | `POST /v1/watches/{id}/remove`   | Empty object                                                           | Delete watch and cascading notifications                                                    |
+| `GET /v1/watches/summary`        | None                                                                   | Read-only aggregate counts by status and last evaluation age (no identifiers or capabilities) |
 
 Every watch request requires `X-Watch-Key`, a client-generated 32-byte random capability encoded as 64 lowercase hexadecimal characters. Never put it in a URL, log or public artifact. The server stores SHA-256 of the capability. Correct IDs with incorrect capabilities receive the same missing result. An address is not an authorization credential. These capabilities grant access to watch data only and cannot move funds.
 
@@ -36,6 +37,49 @@ Migration `004_withdrawal_watches.sql` stores observations and notifications sep
 Only an unmet-to-met transition or an explicit rearm creates a new notification. A first successful observation also notifies. Repeated met states do not duplicate; unknown preserves the last known eligibility and does not rearm it. Updates, cycle increments and notification insertion commit in one database transaction. Removal cascades to notifications. Expired watches are pruned.
 
 The minimum scheduling interval is 60 seconds; it is not a delivery SLA. Provider availability, the current 120-second lease and worker capacity affect timing. Seven-day expiry and creation/rate/capacity limits bound retention and work. In-app delivery requires no external recipient or service. Browser permission is handled by the frontend.
+
+## Watch lifecycle transcript
+
+The checked-in implementation (`src/tools.ts`, `src/watches.ts`) does **not** provide dedicated `/pause` or `/resume` endpoints. Instead, notifications stop repeating once a watch becomes `met` until rearmed (`POST /v1/watches/{id}/rearm`), and stopping a watch permanently uses `POST /v1/watches/{id}/remove` (resuming monitoring later requires creating a new watch with `POST /v1/watches`).
+
+Use placeholders for all access values and never log, commit, or share `X-Watch-Key`:
+
+```bash
+# 1. Create a watch (expected: 200 OK with {"id":"<WATCH_ID>","expiresAt":"..."})
+curl -sS -X POST "<BASE_URL>/v1/watches" \
+  -H "Content-Type: application/json" \
+  -H "X-Watch-Key: <WATCH_KEY>" \
+  -d '{"owner":"<OWNER_ADDRESS>","epoch":"<EPOCH>","kind":"exit","sharesRaw":"10000000","minimumRaw":"9000000","movementBps":50}'
+
+# 2. Read current state and notifications (expected: 200 OK with {"watch":{...},"notifications":[...]})
+curl -sS "<BASE_URL>/v1/watches/<WATCH_ID>" \
+  -H "X-Watch-Key: <WATCH_KEY>"
+
+# 3. Mark a notification read (expected: 200 OK with {"seen":true})
+curl -sS -X POST "<BASE_URL>/v1/watches/<WATCH_ID>/seen" \
+  -H "Content-Type: application/json" \
+  -H "X-Watch-Key: <WATCH_KEY>" \
+  -d '{"notification":"<NOTIFICATION_ID>"}'
+
+# 4. Rearm eligibility notifications after a met state (expected: 200 OK with {"rearmed":true}, or 409 WatchBusy if leased)
+curl -sS -X POST "<BASE_URL>/v1/watches/<WATCH_ID>/rearm" \
+  -H "Content-Type: application/json" \
+  -H "X-Watch-Key: <WATCH_KEY>" \
+  -d '{}'
+
+# 5. Stop/remove the watch (expected: 200 OK with {"removed":true})
+curl -sS -X POST "<BASE_URL>/v1/watches/<WATCH_ID>/remove" \
+  -H "Content-Type: application/json" \
+  -H "X-Watch-Key: <WATCH_KEY>" \
+  -d '{}'
+
+# 6. Confirm removal (expected: 404 Not Found with {"code":"NotFound","copyKey":"watch.not_found"})
+curl -sS "<BASE_URL>/v1/watches/<WATCH_ID>" \
+  -H "X-Watch-Key: <WATCH_KEY>"
+
+# 7. Operator aggregate summary (expected: 200 OK with {"total":...,"counts":{...},"expired":...,"lastEvaluationAgeSeconds":...})
+curl -sS "<BASE_URL>/v1/watches/summary"
+```
 
 ## Test and operate
 

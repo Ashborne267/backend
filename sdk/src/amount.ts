@@ -16,11 +16,15 @@ export function rawAmount(value: string, positive = true): bigint {
   if (positive && n === 0n) throw new MierkhatError("Zero", "input.positive");
   return n;
 }
-export function parseAmount(text: string, decimals: number): string {
+function parseDecimalAmount(
+  text: string,
+  decimals: number,
+  positive: boolean,
+): string {
   if (!Number.isInteger(decimals) || decimals < 0 || decimals > 38)
     throw new MierkhatError("Decimals", "input.invalid");
   const value = text.trim();
-  if(value.length>80)throw new MierkhatError("Overflow","input.too_large");
+  if (value.length > 80) throw new MierkhatError("Overflow", "input.too_large");
   if (!/^(0|[1-9][0-9]*)(\.[0-9]+)?$/.test(value))
     throw new MierkhatError("BadAmount", "input.invalid");
   const [whole = "", fraction = ""] = value.split(".");
@@ -29,8 +33,16 @@ export function parseAmount(text: string, decimals: number): string {
   const raw =
     BigInt(whole) * 10n ** BigInt(decimals) +
     BigInt(fraction.padEnd(decimals, "0") || "0");
-  rawAmount(raw.toString());
+  rawAmount(raw.toString(), positive);
   return raw.toString();
+}
+/** Parse a strictly positive decimal string into an exact integer string for signing flows. */
+export function parseAmount(text: string, decimals: number): string {
+  return parseDecimalAmount(text, decimals, true);
+}
+/** Parse a non-negative decimal string (including zero) into an exact integer string for read-only display use. */
+export function parseDisplayAmount(text: string, decimals: number): string {
+  return parseDecimalAmount(text, decimals, false);
 }
 export function formatAmount(value: string, decimals: number): string {
   rawAmount(value, false);

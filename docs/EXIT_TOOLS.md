@@ -18,7 +18,7 @@ All quantities are integer strings in their exact token/share units; no floating
 | `POST /v1/watches/{id}/seen`     | `notification` UUID                                                    | Mark notification read                                                                      |
 | `POST /v1/watches/{id}/rearm`    | Empty object                                                           | Explicitly request another eligibility notification                                         |
 | `POST /v1/watches/{id}/remove`   | Empty object                                                           | Delete watch and cascading notifications                                                    |
-| `GET /v1/watches/summary`        | None                                                                   | Read-only aggregate counts by status and last evaluation age (no identifiers or capabilities) |
+| `GET /v1/watches/summary` | None | Read-only aggregate counts by status and last evaluation age (no identifiers or capabilities) |
 
 Every watch request requires `X-Watch-Key`, a client-generated 32-byte random capability encoded as 64 lowercase hexadecimal characters. Never put it in a URL, log or public artifact. The server stores SHA-256 of the capability. Correct IDs with incorrect capabilities receive the same missing result. An address is not an authorization credential. These capabilities grant access to watch data only and cannot move funds.
 

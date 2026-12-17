@@ -621,7 +621,7 @@ describe("durable private withdrawal watches", () => {
     ).toBe(false);
     const record = async (state: "met" | "unmet" | "unknown") => {
       await pool.query(
-        "UPDATE withdrawal_watches SET next_check_at=now(),lease_until=NULL WHERE id=$1",
+        "UPDATE withdrawal_watches SET next_check_at=now()-interval '1 second',lease_until=NULL WHERE id=$1",
         [id],
       );
       const row = await s.claim();
@@ -825,7 +825,7 @@ it("claims only synthetic pending records from a mixed queue latency batch witho
   it("exposes read-only aggregate watch summary without identifiers, amounts, or capabilities", async () => {
     const { service: s, b } = service();
     const owner = sdkFixture().draft.intent.owner;
-    const now = new Date("2026-12-17T00:10:00.000Z");
+    const now = new Date(Math.floor(Date.now() / 1000) * 1000);
     expect(await s.summary(now)).toEqual({
       total: 0,
       counts: { pending: 0, met: 0, unmet: 0, unknown: 0 },

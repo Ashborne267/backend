@@ -310,9 +310,15 @@ try {
             valid_before_ledger: ledger.sequence + 36,
           },
         });
-        const review = await prepareExit(draft, bundle, server),
-          attempt = await signExit(review, bundle, wallet, server);
-        assert(attempt, "SigningInvalidated");
+        const review = await prepareExit(draft, bundle, server);
+        const outcome = await signExit(review, bundle, wallet, server);
+        assert(
+          outcome.status === "signed",
+          outcome.status === "cancelled"
+            ? outcome.reason
+            : "SigningInvalidated",
+        );
+        const attempt = outcome.attempt;
         evidence.inFlight = {
           caseId,
           hash: attempt.txHash,

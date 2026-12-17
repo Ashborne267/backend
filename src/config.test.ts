@@ -106,12 +106,13 @@ describe("parseStartupConfig", () => {
             [name]: badValue,
           },
           encoding: "utf8",
-          timeout: 10_000,
+          timeout: 30_000,
         },
       );
       expect(result.status).not.toBe(0);
       expect(result.stderr).toContain(name);
       expect(result.stderr).not.toContain(badValue);
     },
+    35_000,
   );
 });

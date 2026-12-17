@@ -22,6 +22,16 @@ export const recoveryRecordSchema = z
     (v) => !v.terminal || v.state === "succeeded" || v.state === "failed",
   );
 export type RecoveryRecord = z.infer<typeof recoveryRecordSchema>;
+export type RecoveryEnvironment = RecoveryRecord["environment"];
+export type RecoveryStorageStatus = "ok" | "empty" | "partial" | "blocked";
+export interface RecoveryStorageDiagnostics {
+  readonly status: RecoveryStorageStatus;
+  readonly environment?: RecoveryEnvironment;
+  readonly records: readonly RecoveryRecord[];
+  readonly healthyCount: number;
+  readonly unreadableCount: number;
+  readonly blocked: boolean;
+}
 export interface RecoveryStorage {
   readonly length: number;
   key(index: number): string | null;
@@ -32,11 +42,10 @@ export const recoveryKey = (p: Pick<PendingPointer, "environment" | "hash">) =>
   `mierkhat.pending.${p.environment}.${p.hash}`;
 const terminalKey = (p: Pick<PendingPointer, "environment" | "hash">) =>
   `mierkhat.terminal.${p.environment}.${p.hash}`;
-function storedRecord(storage: Pick<RecoveryStorage, "getItem">, key: string) {
+function parseStoredRecord(raw: string | null, key: string): RecoveryRecord | undefined {
+  if (raw === null) return undefined;
   try {
-    const result = recoveryRecordSchema.safeParse(
-      JSON.parse(storage.getItem(key) ?? "null"),
-    );
+    const result = recoveryRecordSchema.safeParse(JSON.parse(raw));
     return result.success &&
       (key === recoveryKey(result.data) ||
         (result.data.terminal && key === terminalKey(result.data)))
@@ -46,28 +55,90 @@ function storedRecord(storage: Pick<RecoveryStorage, "getItem">, key: string) {
     return undefined;
   }
 }
-export function readPendingRecords(
-  storage: Pick<RecoveryStorage, "length" | "key" | "getItem">,
-): RecoveryRecord[] {
-  const records = new Map<string, RecoveryRecord>();
+function storedRecord(storage: Pick<RecoveryStorage, "getItem">, key: string) {
   try {
-    for (let n = 0; n < storage.length; n++) {
+    return parseStoredRecord(storage.getItem(key), key);
+  } catch {
+    return undefined;
+  }
+}
+function keyPattern(environment?: RecoveryEnvironment): RegExp {
+  return environment
+    ? new RegExp(`^mierkhat\\.(pending|terminal)\\.${environment}\\.`)
+    : /^mierkhat\.(pending|terminal)\./;
+}
+function scanRecoveryStorage(
+  storage: Pick<RecoveryStorage, "length" | "key" | "getItem">,
+  environment?: RecoveryEnvironment,
+): RecoveryStorageDiagnostics {
+  const records = new Map<string, RecoveryRecord>();
+  const pattern = keyPattern(environment);
+  let unreadableCount = 0;
+  try {
+    const count = storage.length;
+    for (let n = 0; n < count; n++) {
       const key = storage.key(n);
-      if (!key || !/^mierkhat\.(pending|terminal)\./.test(key)) continue;
-      const record = storedRecord(storage, key);
-      if (!record) continue;
-      const identity = recoveryKey(record), prior = records.get(identity);
+      if (!key || !pattern.test(key)) continue;
+      const raw = storage.getItem(key);
+      const record = parseStoredRecord(raw, key);
+      if (!record) {
+        unreadableCount++;
+        continue;
+      }
+      if (environment && record.environment !== environment) continue;
+      const identity = recoveryKey(record),
+        prior = records.get(identity);
       if (!prior?.terminal || (record.terminal && key === terminalKey(record)))
         records.set(identity, record);
     }
   } catch {
     /* Storage access can be denied without invalidating in-memory tracking. */
+    return Object.freeze({
+      status: "blocked",
+      ...(environment ? { environment } : {}),
+      records: Object.freeze([]),
+      healthyCount: 0,
+      unreadableCount: 0,
+      blocked: true,
+    });
   }
-  return [...records.values()].sort(
-    (a, b) =>
-      Number(!!a.terminal) - Number(!!b.terminal) ||
-      b.createdAt.localeCompare(a.createdAt),
+  const sorted = Object.freeze(
+    [...records.values()]
+      .sort(
+        (a, b) =>
+          Number(!!a.terminal) - Number(!!b.terminal) ||
+          b.createdAt.localeCompare(a.createdAt),
+      )
+      .map((r) => Object.freeze({ ...r })),
   );
+  const status: RecoveryStorageStatus =
+    unreadableCount > 0 ? "partial" : sorted.length === 0 ? "empty" : "ok";
+  return Object.freeze({
+    status,
+    ...(environment ? { environment } : {}),
+    records: sorted,
+    healthyCount: sorted.length,
+    unreadableCount,
+    blocked: false,
+  });
+}
+export function diagnoseRecoveryStorage(
+  storage: Pick<RecoveryStorage, "length" | "key" | "getItem">,
+  environment?: RecoveryEnvironment,
+): RecoveryStorageDiagnostics {
+  return scanRecoveryStorage(storage, environment);
+}
+export function listRecoveryRecords(
+  storage: Pick<RecoveryStorage, "length" | "key" | "getItem">,
+  environment: RecoveryEnvironment,
+): readonly RecoveryRecord[] {
+  return scanRecoveryStorage(storage, environment).records;
+}
+export function readPendingRecords(
+  storage: Pick<RecoveryStorage, "length" | "key" | "getItem">,
+  environment?: RecoveryEnvironment,
+): RecoveryRecord[] {
+  return scanRecoveryStorage(storage, environment).records.map((r) => ({ ...r }));
 }
 export function rememberPending(
   pointer: PendingPointer | RecoveryRecord,

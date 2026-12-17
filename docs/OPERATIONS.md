@@ -44,3 +44,34 @@ The checked-in daily Vercel cron provides retention housekeeping on Hobby. Provi
 Encrypted signed payloads and idempotency keys expire after 24 hours. Terminal evidence immediately removes signed bytes. Unsigned reviews are pruned 24 hours after expiry. Terminal tracking is retained for 90 days; unresolved public hashes remain for reconciliation. Expired signatures are not proof of prior failure.
 
 Restart with the same database, payload key and registry so workers can resume exact attempts. Do not request a replacement signature while the original remains uncertain. Disabling construction does not pause an immutable on-chain guard. New profiles need verified pins, client authorization and their own acceptance evidence. Mainnet remains disabled.
+
+## Stellar testnet reset checklist
+
+When Stellar resets the public testnet ledger, previously deployed contracts, issuer accounts, and transaction history are wiped while `TESTNET_RPC_URLS`, `sdk/deployments/index.json`, and retained database/client receipt references still point to pre-reset state. Follow this sequence before re-enabling traffic:
+
+1. **Pause workers and revalidate provider identity**:
+   - Set `WORKERS_ENABLED=0` so background reconciliation and watch cycles (`src/jobs.ts`) do not run against a partially reset RPC.
+   - Confirm `TESTNET_RPC_URLS` points to updated post-reset endpoints. `Providers.run` (`src/providers.ts`) checks `server.getNetwork()` against `"Test SDF Network ; September 2015"` (`Provider network mismatch`) and `latestLedger(server)` within 60 seconds (`Provider ledger stale`), cooling down failing endpoints for 30 seconds before a single half-open probe.
+   - Verify `GET /v1/health` returns `200` (`{ status: "ready", enabledDeployments }`) and `GET /v1/network` returns fresh post-reset ledger metadata.
+2. **Rotate configuration epochs and deployment records**:
+   - Do not reuse a pre-reset `epoch` with new contract addresses. Mark wiped pre-reset entries in `sdk/deployments/index.json` (or `DEPLOYMENT_REGISTRY`) with `"enabled": false`, deploy new contracts, and add new `epoch` records with `"enabled": true`, `"reviewed": true`, updated `guard`, `guardWasmHash`, `profile`, and recomputed `profileHash` (`profileHash` / `bundleProfileHash` in `sdk/src/codec.ts`).
+   - Validate the registry and rebuild the SDK before restarting the API:
+     ```sh
+     pnpm --filter @mierkhat/sdk check:deployments
+     pnpm --filter @mierkhat/sdk build
+     ```
+     `check:deployments` (`sdk/scripts/check-deployments.ts`) enforces unique `environment:epoch` keys, `bundleSchema`, `validateBundle(b, "read")`, and `validateBundle(b)` for enabled records. `verifyReview` (`sdk/src/policy.ts`) rejects reviews from prior epochs with `DraftDomain`.
+3. **Reconcile retained public receipt references**:
+   - Pre-reset hashes retained in PostgreSQL (`src/store.ts`) or browser `RecoveryStorage` (`mierkhat.pending.<env>.<hash>` / `mierkhat.terminal.<env>.<hash>` in `sdk/src/recovery.ts`) will return `NOT_FOUND` from `server.getTransaction(hash)` after a reset; `decodeKnownReceipt` (`sdk/src/rpc.ts`) reports `state: "unknown"` (unless an archive lookup resolves) and never fabricates terminal status.
+   - Keep retired pre-reset records in `sdk/deployments/index.json` with `"enabled": false` so `GET /v1/transactions/:hash` (`src/app.ts`) can still resolve known `guard` addresses in `"read"` mode without permitting new signing.
+   - Re-fund/reconfigure the dedicated testnet issuer (`TESTNET_FAUCET_KEY_FILE` / `TESTNET_FAUCET_SECRET`) for the new asset contracts, then re-enable `WORKERS_ENABLED`.
+
+Reproducible local checks (verified in this repository without live testnet credentials):
+
+```sh
+pnpm --filter @mierkhat/sdk check:deployments
+pnpm test
+pnpm --filter @mierkhat/sdk test
+```
+
+`src/providers.test.ts` verifies network mismatch, stale-ledger rejection, and half-open probing; `src/app.test.ts` verifies `/v1/health` and `/v1/environments`; `sdk/src/security.test.ts` and `sdk/src/recovery.test.ts` verify `DraftDomain` epoch isolation and recovery-record handling. Live post-reset contract redeployment and RPC probing against a freshly reset Stellar testnet are not reproduced in this standalone offline check.

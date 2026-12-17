@@ -19,6 +19,27 @@ pnpm --filter @mierkhat/sdk exec tsx scripts/generate-bindings.ts "$PWD/../contr
 
 Use an absolute path. Generated types/spec are committed, so ordinary SDK/app consumers do not need Rust or Stellar CLI. See [contracts evidence](https://github.com/Mierkhat/contracts/blob/main/docs/EVIDENCE.md) and its release status for exact observations and remaining gates.
 
+## Updating generated bindings and interpreting tracked receipts
+
+Before decoding or reconciling a previously tracked receipt after updating generated bindings, verify three invariants against the checked-in SDK:
+
+1. **Package version and compiled output**: Check `@mierkhat/sdk` in `sdk/package.json` (currently `0.1.0`, referenced as `"workspace:^0.1.0"` in `package.json`) and rebuild `sdk/dist/` whenever `sdk/src/generated/` changes:
+   ```sh
+   pnpm --filter @mierkhat/sdk build
+   ```
+   Package exports in `sdk/package.json` resolve to `./dist/index.js` and `./dist/index.d.ts`, so running tests or consumers without rebuilding reads stale artifacts.
+2. **Deployment epoch**: Each record in `sdk/deployments/index.json` is uniquely keyed by `environment` and `epoch` (`sdk/scripts/check-deployments.ts`) and binds `guard`, `guardWasmHash`, `profileHash`, and optional `migration` (`sdk/src/model.ts`). Client recovery entries (`RecoveryRecord` in `sdk/src/recovery.ts`) retain `environment`, `epoch`, `hash`, and `intentHash`, and `verifyReview` (`sdk/src/policy.ts`) rejects epoch mismatches with `DraftDomain`. Keep historical epochs in `sdk/deployments/index.json` with `enabled: false` so `validateBundle(bundle, "read")` and `decodeKnownReceipt` (`sdk/src/rpc.ts`) can still match the on-chain `guard` contract address and select `execute_exit` vs `execute_migration` (`decodeContractReceipt`).
+3. **Spec provenance**: `sdk/src/codec.ts` loads `sdk/src/generated/spec.json` (`spec`, exit domain) and `sdk/src/generated/migration-spec.json` (`migrationSpec`, migration domain). `sdk/scripts/generate-bindings.ts` regenerates `spec.json` and `types.ts` from `mierkhat_guard.wasm` using `contract.Spec.fromWasm` and `stellar contract bindings typescript` (`migration-spec.json` is committed separately). Committed ABI fixtures (`sdk/fixtures/host.json` and `sdk/fixtures/testnet-auth.json`) record `source` metadata (`tool`, `abiDomain`, `spec`).
+
+Reproducible local verification (verified in this repository without live credentials or a sibling `contracts` checkout):
+
+```sh
+pnpm --filter @mierkhat/sdk check:deployments
+pnpm --filter @mierkhat/sdk test
+```
+
+`sdk/src/codec.test.ts` and `sdk/src/security.test.ts` verify byte-for-byte XDR regeneration for `RouteProfile`, `ExitIntent`, `ExitReceipt`, and migration-domain values against the committed fixtures. Re-running `sdk/scripts/generate-bindings.ts` against a freshly compiled WASM binary requires a sibling `contracts` build and `stellar` CLI and has not been reproduced in this standalone backend check.
+
 ## Response loss, concurrent providers and process recovery
 
 From the backend root, run `pnpm exec tsx scripts/testnet-recovery-matrix.ts` after the dedicated journey account has been funded and received real test tokens. The runner reuses its actual shares or makes a real deposit when needed. It starts temporary PostgreSQL and separate API processes, submits genuine guarded transactions and checks ledger balances and receipts. Fault relays forward real RPC/HTTP traffic and deliberately drop selected responses; they never fabricate chain results. Only the runner's own API processes are killed. OpenSSL is required for the temporary HTTPS relay certificate.

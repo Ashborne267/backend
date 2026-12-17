@@ -142,6 +142,34 @@ it("prefers terminal sidecars over older legacy terminal records regardless of k
   expect(readPendingRecords({ ...s, key: n => s.key(s.length - 1 - n) })[0]?.state).toBe("succeeded");
 });
 
+it("detects silent no-op storage and read-restricted sessions without throwing", () => {
+  const noopStorage = {
+    length: 0,
+    key: () => null,
+    getItem: () => null,
+    setItem: () => {},
+  };
+  expect(rememberPending(pointer, noopStorage)).toBe(false);
+  expect(readPendingRecords(noopStorage)).toEqual([]);
+
+  const restrictedStorage = {
+    get length(): number {
+      throw new Error("SecurityError");
+    },
+    key: () => {
+      throw new Error("SecurityError");
+    },
+    getItem: () => {
+      throw new Error("SecurityError");
+    },
+    setItem: () => {
+      throw new Error("SecurityError");
+    },
+  };
+  expect(rememberPending(pointer, restrictedStorage)).toBe(false);
+  expect(readPendingRecords(restrictedStorage)).toEqual([]);
+});
+
 it("prunes one old entry alongside a current pending pointer without removing another identity's records or retaining signed bytes (#87)", () => {
   const s = storage();
   const ownerA = Keypair.random().publicKey();

@@ -1,3 +1,4 @@
+import { FEE_DECIMALS, type FeeDisplay, type FeeStroops } from "./model.js";
 export const I128_MAX = (1n << 127n) - 1n;
 export class MierkhatError extends Error {
   constructor(
@@ -40,4 +41,20 @@ export function formatAmount(value: string, decimals: number): string {
   const digits = value.padStart(decimals + 1, "0");
   const fraction = digits.slice(-decimals).replace(/0+$/, "");
   return digits.slice(0, -decimals) + (fraction ? "." + fraction : "");
+}
+export function toFeeStroops(value: string): FeeStroops {
+  rawAmount(value, false);
+  return value as FeeStroops;
+}
+export function formatFeeStroops(value: FeeStroops | string): string {
+  return formatAmount(toFeeStroops(value), FEE_DECIMALS);
+}
+export function feeDisplay(value: FeeStroops | string): FeeDisplay {
+  const stroops = toFeeStroops(value);
+  return {
+    stroops,
+    xlm: formatAmount(stroops, FEE_DECIMALS),
+    decimals: FEE_DECIMALS,
+    unit: "XLM",
+  };
 }

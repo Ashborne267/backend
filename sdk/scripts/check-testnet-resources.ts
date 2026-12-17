@@ -2,6 +2,13 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { rpc, xdr, scValToNative, Transaction } from "@stellar/stellar-sdk";
 import { bundleSchema, txV1 } from "../src/index.js";
+import {
+  assertRouteHeadroom,
+  extractProtocolLimits,
+  extractResourceUsage,
+  formatRouteHeadroomSummary,
+  summarizeRouteHeadroom,
+} from "../src/resource-headroom.js";
 const b = bundleSchema.parse(
     JSON.parse(
       await readFile(
@@ -54,95 +61,41 @@ const settings = Object.assign(
     (e: any) => e.val.config_setting,
   ),
 );
-const compute = settings.contract_compute_v0,
-  io = settings.contract_ledger_cost_v0,
-  events = settings.contract_events_v0,
-  bandwidth = settings.contract_bandwidth_v0,
-  ext = settings.contract_ledger_cost_ext_v0;
 const tx = new Transaction(result.envelopeXdr, b.networkPassphrase),
   body = txV1(tx);
 if (body.ext.type !== "sorobanData") throw Error("Resources missing");
 const resources = body.ext.sorobanData.resources;
-const values: [string, number, number][] = [
-  [
-    "instructions",
-    Math.max(metrics.cpu_insn!, resources.instructions),
-    Number(compute.tx_max_instructions),
-  ],
-  ["memoryBytes", metrics.mem_byte!, compute.tx_memory_limit],
-  [
-    "diskReadBytes",
-    Math.max(metrics.ledger_read_byte!, resources.diskReadBytes),
-    io.tx_max_disk_read_bytes,
-  ],
-  [
-    "writeBytes",
-    Math.max(metrics.ledger_write_byte!, resources.writeBytes),
-    io.tx_max_write_bytes,
-  ],
-  [
-    "footprintEntries",
-    resources.footprint.readOnly.length + resources.footprint.readWrite.length,
-    ext.tx_max_footprint_entries,
-  ],
-  [
-    "writeEntries",
-    resources.footprint.readWrite.length,
-    io.tx_max_write_ledger_entries,
-  ],
-  [
-    "eventsAndReturnBytes",
-    metrics.emit_event_byte! + (result.returnValue?.toXDR().length ?? 0),
-    events.tx_max_contract_events_size_bytes,
-  ],
-  [
-    "transactionBytes",
-    result.envelopeXdr.toXDR().length,
-    bandwidth.tx_max_size_bytes,
-  ],
-  [
-    "largestDataKeyBytes",
-    metrics.max_rw_key_byte!,
-    settings.contract_data_key_size_bytes,
-  ],
-  [
-    "largestDataEntryBytes",
-    metrics.max_rw_data_byte!,
-    settings.contract_data_entry_size_bytes,
-  ],
-];
-const comparisons = values.map(([resource, used, limit]) => ({
-  resource,
+const used = extractResourceUsage(
+  metrics,
+  resources,
+  metrics.emit_event_byte! + (result.returnValue?.toXDR().length ?? 0),
+  result.envelopeXdr.toXDR().length,
+);
+const limits = extractProtocolLimits(settings);
+const summary = summarizeRouteHeadroom({
+  bundle: b,
+  observedLedger: result.ledger,
+  settingsLedger: entries.latestLedger,
+  transactionHash: journey.operations.exit.hash,
   used,
-  limit,
-  headroomPercent: ((limit - used) * 100) / limit,
-  passes:
-    Number.isFinite(used) &&
-    Number.isFinite(limit) &&
-    used >= 0 &&
-    limit > 0 &&
-    used <= limit * 0.8,
-}));
-if (comparisons.some((v) => !v.passes))
-  throw Error(
-    "Insufficient or unmeasured headroom: " + JSON.stringify(comparisons),
-  );
+  limits,
+});
+assertRouteHeadroom(summary);
 const evidence = {
   checkedAt: new Date().toISOString(),
   network: b.networkPassphrase,
   protocol: Number((await s.getNetwork()).protocolVersion),
-  settingsLedger: entries.latestLedger,
+  settingsLedger: summary.settingsLedger,
   transactionHash: journey.operations.exit.hash,
-  transactionLedger: result.ledger,
-  route: {
-    assets: b.profile.assets.length,
-    swaps: b.profile.assets.filter((a) => a.pair).length,
-  },
+  transactionLedger: summary.observedLedger,
+  route: summary.route,
   metrics,
   declaredResources: JSON.parse(JSON.stringify(resources)),
   settings,
-  comparisons,
-  allMeasuredLimitsHaveAtLeast20PercentHeadroom: true,
+  comparisons: summary.comparisons,
+  minHeadroomPercent: summary.minHeadroomPercent,
+  allMeasuredLimitsHaveAtLeast20PercentHeadroom:
+    summary.allMeasuredLimitsHaveAtLeast20PercentHeadroom,
   scope:
     "Committed strategy free two asset direct route. Different profiles and cold archived footprints require their own measurements.",
 };
@@ -154,6 +107,6 @@ await writeFile(
   JSON.stringify(evidence, null, 2) + "\n",
 );
 console.log(
-  "PASS committed network metrics and current protocol limits",
-  comparisons,
+  "PASS committed network metrics and current protocol limits\n" +
+    formatRouteHeadroomSummary(summary),
 );

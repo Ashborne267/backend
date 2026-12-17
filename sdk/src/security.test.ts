@@ -7,7 +7,7 @@ import {
   xdr,
 } from "@stellar/stellar-sdk";
 import { ExitController } from "./controller.js";
-import { formatAmount, I128_MAX, parseAmount, rawAmount } from "./amount.js";
+import { MierkhatError, formatAmount, I128_MAX, parseAmount, rawAmount } from "./amount.js";
 import {
   digest,
   hex,
@@ -19,7 +19,11 @@ import {
   unhex,
 } from "./codec.js";
 import {
+  DEPLOYMENT_VALIDATION_ERRORS,
   authDigest,
+  describeDeploymentValidationError,
+  validateBundle,
+  validateIntent,
   verifyReview,
   verifySigned,
   txV1,
@@ -271,4 +275,129 @@ it("rejects an old review when the deployment epoch changes with the same contra
       f.ledger,
     ),
   ).toThrow("DraftDomain");
+});
+
+describe("review expiry equality boundaries (#95)", () => {
+  it("accepts the last valid ledger and rejects the first expired or stale ledger through verifyReview", () => {
+    const f = sdkFixture();
+    const lastFreshLedger = {
+      sequence: f.review.preparedLedger + 4,
+      timestamp: String(BigInt(f.review.preparedTime) + 20n),
+    };
+    expect(verifyReview(f.review, f.draft, f.bundle, lastFreshLedger)).toEqual(
+      f.review,
+    );
+    expect(() =>
+      verifyReview(f.review, f.draft, f.bundle, {
+        ...lastFreshLedger,
+        sequence: f.review.preparedLedger + 5,
+      }),
+    ).toThrow("StaleQuote");
+    expect(() =>
+      verifyReview(f.review, f.draft, f.bundle, {
+        ...lastFreshLedger,
+        timestamp: String(BigInt(f.review.preparedTime) + 21n),
+      }),
+    ).toThrow("StaleQuote");
+
+    const nearExpiryReview = {
+      ...f.review,
+      preparedLedger: 120,
+      preparedTime: "1100",
+    };
+    const lastAcceptedExpiry = {
+      sequence: f.draft.intent.valid_before_ledger - 1,
+      timestamp: String(BigInt(f.draft.intent.valid_before_time) - 1n),
+    };
+    expect(() =>
+      validateIntent(f.draft, f.bundle, lastAcceptedExpiry),
+    ).not.toThrow();
+    expect(
+      verifyReview(nearExpiryReview, f.draft, f.bundle, lastAcceptedExpiry),
+    ).toEqual(nearExpiryReview);
+
+    const firstRejectedLedger = {
+      sequence: f.draft.intent.valid_before_ledger,
+      timestamp: lastAcceptedExpiry.timestamp,
+    };
+    expect(() =>
+      validateIntent(f.draft, f.bundle, firstRejectedLedger),
+    ).toThrow("Expired");
+    expect(() =>
+      verifyReview(nearExpiryReview, f.draft, f.bundle, firstRejectedLedger),
+    ).toThrow("Expired");
+
+    const firstRejectedTime = {
+      sequence: lastAcceptedExpiry.sequence,
+      timestamp: f.draft.intent.valid_before_time,
+    };
+    expect(() =>
+      validateIntent(f.draft, f.bundle, firstRejectedTime),
+    ).toThrow("Expired");
+    expect(() =>
+      verifyReview(nearExpiryReview, f.draft, f.bundle, firstRejectedTime),
+    ).toThrow("Expired");
+  });
+});
+
+describe("deployment validation error descriptions (#94)", () => {
+  it("distinguishes malformed bundle, unsupported epoch, and network mismatch without changing policy", () => {
+    const f = sdkFixture();
+
+    const capture = (fn: () => unknown) => {
+      try {
+        fn();
+      } catch (error) {
+        return describeDeploymentValidationError(error);
+      }
+      throw new Error("Expected validation error");
+    };
+
+    const malformedSchema = capture(() =>
+      validateBundle({ ...f.bundle, profile: null }),
+    );
+    expect(malformedSchema).toEqual(
+      DEPLOYMENT_VALIDATION_ERRORS.MalformedBundle,
+    );
+    expect(malformedSchema?.category).toBe("malformed_bundle");
+
+    const malformedTokens = capture(() =>
+      validateBundle({ ...f.bundle, tokens: [f.bundle.tokens[0]!] }),
+    );
+    expect(malformedTokens?.category).toBe("malformed_bundle");
+    expect(malformedTokens?.code).toBe("TokenMetadata");
+
+    const disabledEpoch = capture(() =>
+      validateBundle({ ...f.bundle, enabled: false }),
+    );
+    expect(disabledEpoch?.category).toBe("unsupported_epoch");
+    expect(disabledEpoch?.code).toBe("DeploymentDisabled");
+
+    const changedEpoch = capture(() =>
+      validateIntent(f.draft, { ...f.bundle, epoch: "next-epoch" }),
+    );
+    expect(changedEpoch?.category).toBe("unsupported_epoch");
+    expect(changedEpoch?.code).toBe("DraftDomain");
+
+    const wrongNetworkDomain = capture(() =>
+      validateIntent(
+        {
+          ...f.draft,
+          intent: { ...f.draft.intent, network_id: "00".repeat(32) },
+        },
+        f.bundle,
+      ),
+    );
+    expect(wrongNetworkDomain?.category).toBe("network_mismatch");
+    expect(wrongNetworkDomain?.code).toBe("WrongDomain");
+
+    expect(
+      describeDeploymentValidationError(
+        new MierkhatError("RpcNetwork", "network.wrong"),
+      )?.category,
+    ).toBe("network_mismatch");
+    expect(
+      describeDeploymentValidationError(new Error("unrelated")),
+    ).toBeUndefined();
+  });
 });

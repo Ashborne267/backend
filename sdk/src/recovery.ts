@@ -27,6 +27,7 @@ export interface RecoveryStorage {
   key(index: number): string | null;
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem(key: string): void;
 }
 export const recoveryKey = (p: Pick<PendingPointer, "environment" | "hash">) =>
   `mierkhat.pending.${p.environment}.${p.hash}`;
@@ -103,4 +104,42 @@ export function rememberObservation(
       observation.state === "succeeded" || observation.state === "failed",
   });
   return record.success && rememberPending(record.data, storage);
+}
+export interface PruneRecoveryOptions {
+  now?: number | Date;
+  maxAgeMs?: number;
+  owner?: string;
+  environment?: RecoveryRecord["environment"];
+}
+const DEFAULT_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+export function prunePendingRecords(
+  storage: Pick<RecoveryStorage, "length" | "key" | "getItem" | "removeItem">,
+  options: PruneRecoveryOptions = {},
+): number {
+  const nowMs =
+    options.now instanceof Date
+      ? options.now.getTime()
+      : (options.now ?? Date.now());
+  const maxAgeMs = options.maxAgeMs ?? DEFAULT_RETENTION_MS;
+  if (!Number.isFinite(nowMs) || !Number.isFinite(maxAgeMs) || maxAgeMs < 0)
+    return 0;
+  try {
+    const toRemove: string[] = [];
+    for (let n = 0; n < storage.length; n++) {
+      const key = storage.key(n);
+      if (!key || !/^mierkhat\.(pending|terminal)\./.test(key)) continue;
+      const record = storedRecord(storage, key);
+      if (!record) continue;
+      if (options.environment && record.environment !== options.environment)
+        continue;
+      if (options.owner && record.owner !== options.owner) continue;
+      const createdAtMs = Date.parse(record.createdAt);
+      if (!Number.isFinite(createdAtMs)) continue;
+      if (nowMs - createdAtMs > maxAgeMs) toRemove.push(key);
+    }
+    for (const key of toRemove) storage.removeItem(key);
+    return toRemove.length;
+  } catch {
+    return 0;
+  }
 }

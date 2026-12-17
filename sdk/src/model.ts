@@ -165,6 +165,10 @@ export interface Receipt {
   ledger: number;
   timestamp: string;
 }
+export type ReceiptProvenance =
+  | "live-return-metadata"
+  | "historical-archive"
+  | "confirmed-without-receipt";
 export interface Observation {
   state: AttemptState;
   hash: string;
@@ -172,6 +176,7 @@ export interface Observation {
   receipt?: Receipt;
   actualFee?: string;
   provider?: string;
+  provenance?: ReceiptProvenance;
   observedAt: string;
   rawStatus?: string;
 }

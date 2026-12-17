@@ -75,12 +75,46 @@ export interface WithdrawalReadiness {
 function reason(error: unknown): string {
   return error instanceof MierkhatError ? error.code : "ReadUnavailable";
 }
+function abortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  return new DOMException(
+    typeof signal.reason === "string" && signal.reason
+      ? signal.reason
+      : "The operation was aborted.",
+    "AbortError",
+  );
+}
+async function awaitCancelable<T>(
+  work: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) {
+    work.catch(() => {});
+    throw abortError(signal);
+  }
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(abortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([work, aborted]);
+  } catch (error) {
+    work.catch(() => {});
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
 export async function withdrawalReadiness(
   b: DeploymentBundle,
   s: rpc.Server,
   owner: string,
   bps = 50,
+  signal?: AbortSignal,
 ): Promise<WithdrawalReadiness> {
+  if (signal?.aborted) throw abortError(signal);
   assert(!b.migration, "WithdrawalRoute");
   const base: WithdrawalReadiness = {
     owner,
@@ -93,8 +127,9 @@ export async function withdrawalReadiness(
     testedCandidates: 0,
   };
   try {
-    const account = await accountState(b, s, owner);
-    const ledger = await latestLedger(s);
+    const account = await awaitCancelable(accountState(b, s, owner), signal);
+    if (signal?.aborted) throw abortError(signal);
+    const ledger = await awaitCancelable(latestLedger(s), signal);
     Object.assign(base, {
       observedLedger: ledger.sequence,
       observedAt: ledger.timestamp,
@@ -106,14 +141,23 @@ export async function withdrawalReadiness(
       return { ...base, status: "empty", reason: "NoShares" };
     if (account.tokens.some((t) => !t.trusted))
       return { ...base, status: "setup", reason: "TrustlineRequired" };
-    await loadDeployment(b, s, owner);
+    if (signal?.aborted) throw abortError(signal);
+    await awaitCancelable(loadDeployment(b, s, owner), signal);
     let candidate = BigInt(account.sharesRaw);
     for (let n = 0; n < 4 && candidate > 0n; n++, candidate /= 2n) {
+      if (signal?.aborted) throw abortError(signal);
       base.testedCandidates++;
       try {
-        const q = await quoteExit(b, s, owner, candidate.toString(), true);
+        const q = await awaitCancelable(
+          quoteExit(b, s, owner, candidate.toString(), true),
+          signal,
+        );
+        if (signal?.aborted) throw abortError(signal);
         const draft = draftForQuote(b, owner, q, bps);
-        const review = await prepareExit(draft, b, s, true);
+        const review = await awaitCancelable(
+          prepareExit(draft, b, s, true),
+          signal,
+        );
         return {
           ...base,
           status: n === 0 ? "full" : "partial",
@@ -127,6 +171,7 @@ export async function withdrawalReadiness(
           quote: q,
         };
       } catch (e) {
+        if (signal?.aborted) throw abortError(signal);
         const code = reason(e);
         base.reason = code;
         // Service/configuration errors are not evidence that funds are inaccessible.
@@ -140,6 +185,7 @@ export async function withdrawalReadiness(
     }
     return { ...base, status: "blocked", reason: "NoCandidateTested" };
   } catch (e) {
+    if (signal?.aborted) throw abortError(signal);
     return { ...base, status: "unknown", reason: reason(e) };
   }
 }
@@ -147,6 +193,8 @@ export interface WithdrawalPlan {
   quote: ExitQuote;
   draft: ExitDraft;
   review: Review;
+  observedLedger: number;
+  observedAt: string;
   targetRaw: string;
   testedCandidates: number;
   holdingsRaw: string;
@@ -196,6 +244,8 @@ export async function planWithdrawal(
         quote: q,
         draft,
         review,
+        observedLedger: q.ledger,
+        observedAt: q.timestamp,
         targetRaw,
         testedCandidates: n + 1,
         holdingsRaw: account.sharesRaw,
@@ -220,6 +270,72 @@ export async function planWithdrawal(
     }
   }
   throw last ?? new MierkhatError("TargetUnavailable", "plan.unavailable");
+}
+export interface TargetCandidateResult {
+  epoch: string;
+  environment: DeploymentBundle["environment"];
+  guard: string;
+  available: boolean;
+  reason: string;
+  copyKey?: string;
+  targetRaw: string;
+  plan?: WithdrawalPlan;
+}
+export interface TargetComparison {
+  owner: string;
+  targetRaw: string;
+  results: TargetCandidateResult[];
+  available: TargetCandidateResult[];
+}
+export type TargetRoutePlanner = (
+  b: DeploymentBundle,
+  s: rpc.Server,
+  owner: string,
+  targetRaw: string,
+  bps?: number,
+) => Promise<WithdrawalPlan>;
+/** Compare target withdrawal candidates across a registry while preserving each route's independent outcome. */
+export async function compareTargetCandidates(
+  bundles: readonly DeploymentBundle[],
+  s: rpc.Server,
+  owner: string,
+  targetRaw: string,
+  bps = 50,
+  planRoute: TargetRoutePlanner = planWithdrawal,
+): Promise<TargetComparison> {
+  rawAmount(targetRaw);
+  const results = await Promise.all(
+    bundles.map(async (b): Promise<TargetCandidateResult> => {
+      try {
+        const plan = await planRoute(b, s, owner, targetRaw, bps);
+        return {
+          epoch: b.epoch,
+          environment: b.environment,
+          guard: b.guard,
+          available: true,
+          reason: "TargetAvailable",
+          targetRaw,
+          plan,
+        };
+      } catch (error) {
+        return {
+          epoch: b.epoch,
+          environment: b.environment,
+          guard: b.guard,
+          available: false,
+          reason: reason(error),
+          ...(error instanceof MierkhatError ? { copyKey: error.copyKey } : {}),
+          targetRaw,
+        };
+      }
+    }),
+  );
+  return {
+    owner,
+    targetRaw,
+    results,
+    available: results.filter((entry) => entry.available),
+  };
 }
 export interface MigrationQuote {
   draft: ExitDraft;
@@ -295,4 +411,75 @@ export async function quoteMigration(
     refundAssets: review.migrationEstimate!.refundAssets,
     refundsRaw: review.migrationEstimate!.refunds,
   };
+}
+export interface MigrationCompositionPreview {
+  readOnly: true;
+  epoch: string;
+  owner: string;
+  sharesRaw: string;
+  settlementRaw: string;
+  destination: string;
+  destinationSharesRaw: string;
+  observedLedger: number;
+  observedAt: string;
+  intermediaryInputs: Array<{
+    asset: string;
+    budgetInputRaw: string;
+    convertedRaw: string;
+  }>;
+  destinationDeposits: Array<{
+    asset: string;
+    depositedRaw: string;
+  }>;
+  estimatedRefunds: Array<{
+    asset: string;
+    refundRaw: string;
+  }>;
+}
+/** Build a read-only migration composition preview from a quote without exposing signable or signed review fields. */
+export function migrationCompositionPreview(
+  b: DeploymentBundle,
+  quote: MigrationQuote,
+): MigrationCompositionPreview {
+  assert(b.migration, "MigrationRoute");
+  const migrationIntent = quote.draft.intent.migration;
+  const estimate = quote.review.migrationEstimate;
+  assert(migrationIntent && estimate, "MigrationQuote");
+  return {
+    readOnly: true,
+    epoch: b.epoch,
+    owner: quote.draft.intent.owner,
+    sharesRaw: quote.draft.intent.shares,
+    settlementRaw: quote.settlementRaw,
+    destination: estimate.destination,
+    destinationSharesRaw: quote.destinationSharesRaw,
+    observedLedger: quote.review.preparedLedger,
+    observedAt: quote.review.preparedTime,
+    intermediaryInputs: b.migration.destination_assets.map((entry, i) => ({
+      asset: entry.asset,
+      budgetInputRaw: migrationIntent.convert_inputs[i] ?? "0",
+      convertedRaw: estimate.converted[i] ?? "0",
+    })),
+    destinationDeposits: b.migration.destination_assets.map((entry, i) => ({
+      asset: entry.asset,
+      depositedRaw: quote.depositedRaw[i] ?? "0",
+    })),
+    estimatedRefunds: quote.refundAssets.map((asset, i) => ({
+      asset,
+      refundRaw: quote.refundsRaw[i] ?? "0",
+    })),
+  };
+}
+/** Run a read-only migration simulation and return separated intermediary input, deposit, and refund quantities. */
+export async function previewMigration(
+  b: DeploymentBundle,
+  s: rpc.Server,
+  owner: string,
+  shares: string,
+  bps = 50,
+): Promise<MigrationCompositionPreview> {
+  return migrationCompositionPreview(
+    b,
+    await quoteMigration(b, s, owner, shares, bps),
+  );
 }

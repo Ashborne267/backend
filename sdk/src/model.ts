@@ -188,3 +188,13 @@ export interface WalletAdapter {
     address: string,
   ): Promise<string>;
 }
+export const FEE_DECIMALS = 7 as const;
+export type FeeUnit = "XLM";
+declare const feeStroopsBrand: unique symbol;
+export type FeeStroops = string & { readonly [feeStroopsBrand]: true };
+export interface FeeDisplay {
+  stroops: FeeStroops;
+  xlm: string;
+  decimals: typeof FEE_DECIMALS;
+  unit: FeeUnit;
+}

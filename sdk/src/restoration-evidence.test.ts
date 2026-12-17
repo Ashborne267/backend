@@ -1,5 +1,9 @@
 import { expect, it } from "vitest";
-import { restorationEvidence, verifyRestorationAttempt } from "./restoration-evidence.js";
+import {
+  reconcileProviderObservations,
+  restorationEvidence,
+  verifyRestorationAttempt,
+} from "./restoration-evidence.js";
 import { Transaction, xdr } from "@stellar/stellar-sdk";
 import { restorationKeys, type SetupReview } from "./live.js";
 import { digest } from "./codec.js";
@@ -75,4 +79,234 @@ it("resumes only the exact signed restoration with matching identity and expired
     { ...attempt, evidence: { ...evidence, expiryWitnesses: [] } },
     { ...attempt, evidence: { ...evidence, before: { ledger: 121, entries: [{ key: "unrelated", status: "missing", liveUntilLedger: null }] }, expiryWitnesses: [{ key: "unrelated", observedLiveLedger: 100, liveUntilLedger: 120 }] } },
   ]) expect(() => verifyRestorationAttempt(changed, bundle)).toThrow();
+});
+
+it("reports bounded diagnostic reasons, identifies expired witnesses, and redacts private input", () => {
+  expect(restorationEvidence(identity, live, undefined).reason).toBe("live_entries");
+
+  const missingNoPrior = restorationEvidence(identity, missing, undefined);
+  expect(missingNoPrior.reason).toBe("missing_ledger");
+  expect(missingNoPrior.diagnostic).toEqual({
+    reason: "missing_ledger",
+    expiredWitnesses: [],
+    missingCount: 1,
+    expiredCount: 0,
+  });
+
+  // Controlled ledger progression: not yet expired at 120, then witnessed expiry at 121.
+  const notYetExpired = restorationEvidence(identity, { ...missing, ledger: 120 }, prior);
+  expect(notYetExpired.reason).toBe("missing_ledger");
+  expect(notYetExpired.allMissingKeysHaveExpiryWitnesses).toBe(false);
+  expect(notYetExpired.diagnostic.expiredWitnesses).toEqual([]);
+
+  const expired = restorationEvidence(identity, missing, prior);
+  expect(expired.reason).toBe("witnessed_expiry");
+  expect(expired.diagnostic).toEqual({
+    reason: "witnessed_expiry",
+    expiredWitnesses: [{ key: "instance-a", observedLiveLedger: 100, liveUntilLedger: 120 }],
+    missingCount: 1,
+    expiredCount: 1,
+  });
+
+  // Profile mismatch redacts private/untrusted prior values.
+  const privatePrior = { ...prior, profileHash: "secret-profile-hash-value", privateNote: "secret-token" };
+  const mismatch = restorationEvidence(identity, missing, privatePrior);
+  expect(mismatch.reason).toBe("profile_mismatch");
+  expect(mismatch.allMissingKeysHaveExpiryWitnesses).toBe(false);
+  expect(mismatch.diagnostic.expiredWitnesses).toEqual([]);
+  expect(JSON.stringify(mismatch)).not.toContain("secret-profile-hash-value");
+  expect(JSON.stringify(mismatch)).not.toContain("secret-token");
+
+  // Ledger rollback is classified as missing_ledger and cannot complete restoration.
+  const rollback = restorationEvidence(identity, { ...missing, ledger: 90 }, prior);
+  expect(rollback.reason).toBe("missing_ledger");
+  expect(rollback.allMissingKeysHaveExpiryWitnesses).toBe(false);
+});
+
+it("retains separate valid witnesses for two pinned entries across overlapping ledger progression", () => {
+  const step100 = {
+    ...identity,
+    ...restorationEvidence(
+      identity,
+      {
+        ledger: 100,
+        entries: [
+          { key: "instance-a", status: "live", liveUntilLedger: 120 },
+          { key: "code-a", status: "live", liveUntilLedger: 150 },
+        ],
+      },
+      undefined,
+    ),
+  };
+  expect(step100.expiredKeys).toEqual([]);
+  expect(step100.allMissingKeysHaveExpiryWitnesses).toBe(false);
+  expect(step100.expiryWitnesses).toEqual([
+    { key: "instance-a", observedLiveLedger: 100, liveUntilLedger: 120 },
+    { key: "code-a", observedLiveLedger: 100, liveUntilLedger: 150 },
+  ]);
+
+  // At ledger 121, instance-a has expired while code-a is still live.
+  const step121 = {
+    ...identity,
+    ...restorationEvidence(
+      identity,
+      {
+        ledger: 121,
+        entries: [
+          { key: "instance-a", status: "missing_requires_archive_verification", liveUntilLedger: null },
+          { key: "code-a", status: "live", liveUntilLedger: 150 },
+        ],
+      },
+      step100,
+    ),
+  };
+  expect(step121.expiredKeys).toEqual(["instance-a"]);
+  expect(step121.allMissingKeysHaveExpiryWitnesses).toBe(true);
+  expect(step121.expiryWitnesses).toEqual([
+    { key: "instance-a", observedLiveLedger: 100, liveUntilLedger: 120 },
+    { key: "code-a", observedLiveLedger: 121, liveUntilLedger: 150 },
+  ]);
+
+  // At ledger 140, an inconclusive missing observation for code-a (<= 150) must not count as expired.
+  const step140 = {
+    ...identity,
+    ...restorationEvidence(
+      identity,
+      {
+        ledger: 140,
+        entries: [
+          { key: "instance-a", status: "missing_requires_archive_verification", liveUntilLedger: null },
+          { key: "code-a", status: "missing_requires_archive_verification", liveUntilLedger: null },
+        ],
+      },
+      step121,
+    ),
+  };
+  expect(step140.expiredKeys).toEqual(["instance-a"]);
+  expect(step140.allMissingKeysHaveExpiryWitnesses).toBe(false);
+
+  // At ledger 151, both entries are past their respective liveUntilLedgers.
+  const step151 = {
+    ...identity,
+    ...restorationEvidence(
+      identity,
+      {
+        ledger: 151,
+        entries: [
+          { key: "instance-a", status: "missing_requires_archive_verification", liveUntilLedger: null },
+          { key: "code-a", status: "missing_requires_archive_verification", liveUntilLedger: null },
+        ],
+      },
+      step140,
+    ),
+  };
+  expect(step151.expiredKeys).toEqual(["instance-a", "code-a"]);
+  expect(step151.allMissingKeysHaveExpiryWitnesses).toBe(true);
+  expect(step151.expiryWitnesses).toEqual([
+    { key: "instance-a", observedLiveLedger: 100, liveUntilLedger: 120 },
+    { key: "code-a", observedLiveLedger: 121, liveUntilLedger: 150 },
+  ]);
+
+  // At ledger 160, restoring only instance-a updates its witness without clearing code-a's expiry witness.
+  const step160 = {
+    ...identity,
+    ...restorationEvidence(
+      identity,
+      {
+        ledger: 160,
+        entries: [
+          { key: "instance-a", status: "live", liveUntilLedger: 260 },
+          { key: "code-a", status: "missing_requires_archive_verification", liveUntilLedger: null },
+        ],
+      },
+      step151,
+    ),
+  };
+  expect(step160.expiredKeys).toEqual(["code-a"]);
+  expect(step160.allMissingKeysHaveExpiryWitnesses).toBe(true);
+  expect(step160.expiryWitnesses).toEqual([
+    { key: "instance-a", observedLiveLedger: 160, liveUntilLedger: 260 },
+    { key: "code-a", observedLiveLedger: 121, liveUntilLedger: 150 },
+  ]);
+
+  // Once both entries are live at ledger 161, historical expired witnesses do not mark a live snapshot as expired.
+  const step161 = restorationEvidence(
+    identity,
+    {
+      ledger: 161,
+      entries: [
+        { key: "instance-a", status: "live", liveUntilLedger: 260 },
+        { key: "code-a", status: "live", liveUntilLedger: 261 },
+      ],
+    },
+    step151,
+  );
+  expect(step161.expiredKeys).toEqual([]);
+  expect(step161.allMissingKeysHaveExpiryWitnesses).toBe(false);
+});
+
+it("records supported ledger windows, separates provider disagreements, and stays inconclusive without agreement", () => {
+  const agreed = reconcileProviderObservations([
+    {
+      provider: "rpc-primary",
+      status: "ok",
+      ledgerWindow: { earliestLedger: 90, latestLedger: 121 },
+      snapshot: missing,
+    },
+    {
+      provider: "rpc-secondary",
+      status: "ok",
+      ledgerWindow: { earliestLedger: 95, latestLedger: 121 },
+      snapshot: missing,
+    },
+  ]);
+  expect(agreed.agreement).toBe("agreed");
+  expect(agreed.inconclusive).toBe(false);
+  expect(agreed.providerDisagreements).toEqual([]);
+  expect(agreed.providerObservations.map((o) => o.ledgerWindow)).toEqual([
+    { earliestLedger: 90, latestLedger: 121 },
+    { earliestLedger: 95, latestLedger: 121 },
+  ]);
+
+  const disagreed = reconcileProviderObservations([
+    {
+      provider: "rpc-primary",
+      status: "ok",
+      ledgerWindow: { earliestLedger: 90, latestLedger: 121 },
+      snapshot: missing,
+    },
+    {
+      provider: "rpc-secondary",
+      status: "ok",
+      ledgerWindow: { earliestLedger: 90, latestLedger: 121 },
+      snapshot: {
+        ledger: 121,
+        entries: [{ key: "instance-a", status: "live", liveUntilLedger: 150 }],
+      },
+    },
+  ]);
+  expect(disagreed.agreement).toBe("disagreed");
+  expect(disagreed.inconclusive).toBe(true);
+  expect(disagreed.inconclusiveReason).toBe("provider_disagreement");
+  expect(disagreed.providerDisagreements).toHaveLength(1);
+  expect(disagreed.providerDisagreements[0]!.reason).toBe("status_mismatch");
+
+  const unavailable = reconcileProviderObservations([
+    {
+      provider: "rpc-primary",
+      status: "ok",
+      ledgerWindow: { earliestLedger: 90, latestLedger: 121 },
+      snapshot: missing,
+    },
+    {
+      provider: "rpc-secondary",
+      status: "unreachable",
+      ledgerWindow: { earliestLedger: null, latestLedger: null },
+      error: "timeout",
+    },
+  ]);
+  expect(unavailable.agreement).toBe("unavailable");
+  expect(unavailable.inconclusive).toBe(true);
+  expect(unavailable.inconclusiveReason).toBe("no_provider_agreement");
+  expect(unavailable.providerDisagreements).toEqual([]);
 });

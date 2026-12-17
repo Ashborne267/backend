@@ -16,8 +16,61 @@ import {
   verifySetupSigned,
   type WalletAdapter,
 } from "../src/index.js";
-import { restorationEvidence, verifyRestorationAttempt } from "../src/restoration-evidence.js";
+import {
+  reconcileProviderObservations,
+  restorationEvidence,
+  verifyRestorationAttempt,
+  type LedgerWindow,
+  type ProviderObservation,
+} from "../src/restoration-evidence.js";
 const root = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
+
+function argValue(flag: string): string | undefined {
+  const index = process.argv.indexOf(flag);
+  return index >= 0 ? process.argv[index + 1] : undefined;
+}
+
+const fixturePath = argValue("--fixture");
+if (fixturePath) {
+  const fixture = JSON.parse(await readFile(fixturePath, "utf8")) as {
+    observations: ProviderObservation[];
+  };
+  const reconciliation = reconcileProviderObservations(fixture.observations);
+  const firstSnapshot = fixture.observations.find((o) => o.snapshot)?.snapshot;
+  const missingCount =
+    firstSnapshot?.entries.filter((e) => e.status !== "live").length ?? 0;
+  const status = reconciliation.inconclusive
+    ? `inconclusive_${reconciliation.inconclusiveReason}`
+    : missingCount > 0
+      ? "archive_verification_required"
+      : "waiting_for_actual_entry_expiry";
+  console.log(
+    JSON.stringify(
+      {
+        status,
+        agreement: reconciliation.agreement,
+        inconclusive: reconciliation.inconclusive,
+        ...(reconciliation.inconclusiveReason
+          ? { inconclusiveReason: reconciliation.inconclusiveReason }
+          : {}),
+        providerObservations: reconciliation.providerObservations.map((o) => ({
+          provider: o.provider,
+          status: o.status,
+          ledgerWindow: o.ledgerWindow,
+          ...(o.error ? { error: o.error } : {}),
+        })),
+        providerDisagreements: reconciliation.providerDisagreements,
+        archivedToLiveTransitionVerified: false,
+      },
+      null,
+      2,
+    ),
+  );
+  if (reconciliation.inconclusive) {
+    process.exitCode = 1;
+  }
+  process.exit();
+}
 const bundle = bundleSchema.parse(
   JSON.parse(
     await readFile(
@@ -35,8 +88,19 @@ assert(
   "NetworkMismatch",
 );
 const keys = restorationKeys(bundle);
-async function inspect() {
-  const response = await server.getLedgerEntries(...keys);
+async function ledgerWindowFor(client: rpc.Server, fallbackLatest: number): Promise<LedgerWindow> {
+  try {
+    const health = await client.getHealth();
+    return {
+      earliestLedger: typeof health.oldestLedger === "number" ? health.oldestLedger : null,
+      latestLedger: typeof health.latestLedger === "number" ? health.latestLedger : fallbackLatest,
+    };
+  } catch {
+    return { earliestLedger: null, latestLedger: fallbackLatest };
+  }
+}
+async function inspect(client: rpc.Server = server) {
+  const response = await client.getLedgerEntries(...keys);
   return {
     ledger: response.latestLedger,
     entries: keys.map((key) => {
@@ -54,6 +118,36 @@ async function inspect() {
   };
 }
 const before = await inspect();
+const primaryWindow = await ledgerWindowFor(server, before.ledger);
+const providerObservations: ProviderObservation[] = [
+  {
+    provider: "soroban-testnet.stellar.org",
+    status: "ok",
+    ledgerWindow: primaryWindow,
+    snapshot: before,
+  },
+];
+const secondaryUrl = process.env.SECONDARY_SOROBAN_RPC_URL;
+if (secondaryUrl) {
+  try {
+    const secondary = new rpc.Server(secondaryUrl, { timeout: 12000 });
+    const secondarySnap = await inspect(secondary);
+    providerObservations.push({
+      provider: new URL(secondaryUrl).host,
+      status: "ok",
+      ledgerWindow: await ledgerWindowFor(secondary, secondarySnap.ledger),
+      snapshot: secondarySnap,
+    });
+  } catch (error) {
+    providerObservations.push({
+      provider: secondaryUrl,
+      status: "unreachable",
+      ledgerWindow: { earliestLedger: null, latestLedger: null },
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+const reconciliation = reconcileProviderObservations(providerObservations);
 const live = before.entries.flatMap((entry) =>
   entry.liveUntilLedger === null ? [] : [entry.liveUntilLedger],
 );
@@ -78,9 +172,23 @@ let evidence: any = {
   before,
   earliestExpiryLedger: live.length ? Math.min(...live) + 1 : null,
   missingCount: missing.length,
-  status: missing.length
-    ? "archive_verification_required"
-    : "waiting_for_actual_entry_expiry",
+  agreement: reconciliation.agreement,
+  inconclusive: reconciliation.inconclusive,
+  ...(reconciliation.inconclusiveReason
+    ? { inconclusiveReason: reconciliation.inconclusiveReason }
+    : {}),
+  providerObservations: reconciliation.providerObservations.map((o) => ({
+    provider: o.provider,
+    status: o.status,
+    ledgerWindow: o.ledgerWindow,
+    ...(o.error ? { error: o.error } : {}),
+  })),
+  providerDisagreements: reconciliation.providerDisagreements,
+  status: reconciliation.inconclusive
+    ? `inconclusive_${reconciliation.inconclusiveReason}`
+    : missing.length
+      ? "archive_verification_required"
+      : "waiting_for_actual_entry_expiry",
   archivedToLiveTransitionVerified: false,
   note: "A missing RPC entry alone does not prove archival. TTL cannot be shortened on public testnet. Live entries do not satisfy expired-state acceptance.",
 };
@@ -106,6 +214,7 @@ try {
 if (pending) evidence = { ...pending.evidence, resumedAt: new Date().toISOString() };
 await save();
 if (process.argv.includes("--restore") && (missing.length || pending)) {
+  assert(!reconciliation.inconclusive, `InconclusiveRestoration:${reconciliation.inconclusiveReason}`);
  if (!pending) {
   assert(expiry.allMissingKeysHaveExpiryWitnesses, "ArchiveEvidenceRequired");
   const secret = JSON.parse(
@@ -185,6 +294,11 @@ if (process.argv.includes("--restore") && (missing.length || pending)) {
 console.log(
   JSON.stringify({
     status: evidence.status,
+    agreement: evidence.agreement,
+    inconclusive: evidence.inconclusive,
+    ...(evidence.inconclusiveReason ? { inconclusiveReason: evidence.inconclusiveReason } : {}),
+    providerObservations: evidence.providerObservations,
+    providerDisagreements: evidence.providerDisagreements,
     ledger: before.ledger,
     entries: before.entries.length,
     missingCount: missing.length,

@@ -1,3 +1,4 @@
+import diagnostics from "node:diagnostics_channel";
 import Fastify from "fastify";
 import { exitToolPaths, registerExitTools } from "./tools.js";
 import { WatchService } from "./watches.js";
@@ -84,6 +85,19 @@ const jsonBody = (schema: z.ZodType) => ({
   required: true,
   content: { "application/json": { schema: z.toJSONSchema(schema) } },
 });
+export interface HealthDiagnosticsEvent {
+  route: "/v1/health";
+  statusCode: 200 | 503;
+  status: "ready" | "unavailable";
+  dependencyDurationMs: number;
+  overheadDurationMs: number;
+  totalDurationMs: number;
+  requestId: string;
+  error?: string;
+}
+
+export const healthDiagnosticsChannel = diagnostics.channel("mierkhat:health");
+
 export async function createApp(options: {
   store: Store;
   providers: Providers;
@@ -109,12 +123,39 @@ export async function createApp(options: {
     allowedHeaders: ["Content-Type", "Idempotency-Key", "X-Watch-Key"],
   });
   await app.register(rateLimit, { max: 60, timeWindow: "1 minute" });
+  const requestTiming = new WeakMap<
+    object,
+    {
+      startedAt: number;
+      health?: Omit<
+        HealthDiagnosticsEvent,
+        "overheadDurationMs" | "totalDurationMs"
+      >;
+    }
+  >();
+  app.addHook("onRequest", async (req) => {
+    requestTiming.set(req, { startedAt: performance.now() });
+  });
   app.addHook("onSend", async (_req, reply) => {
     reply
       .header("Cache-Control", "no-store")
       .header("Referrer-Policy", "no-referrer")
       .header("X-Content-Type-Options", "nosniff")
       .header("X-Robots-Tag", "noindex, nofollow");
+  });
+  app.addHook("onResponse", async (req) => {
+    const timing = requestTiming.get(req);
+    if (!timing?.health || !healthDiagnosticsChannel.hasSubscribers) return;
+    const totalDurationMs = performance.now() - timing.startedAt;
+    const overheadDurationMs = Math.max(
+      0,
+      totalDurationMs - timing.health.dependencyDurationMs,
+    );
+    healthDiagnosticsChannel.publish({
+      ...timing.health,
+      overheadDurationMs,
+      totalDurationMs,
+    } satisfies HealthDiagnosticsEvent);
   });
   app.setErrorHandler((error, req, reply) => {
     const clientStatus =
@@ -407,11 +448,35 @@ export async function createApp(options: {
       },
     },
   }));
-  app.get("/v1/health", async (_req, reply) => {
+  app.get("/v1/health", async (req, reply) => {
+    const checkStartedAt = performance.now();
     try {
       await store.pool.query("SELECT 1");
+      const dependencyDurationMs = performance.now() - checkStartedAt;
+      const timing = requestTiming.get(req);
+      if (timing) {
+        timing.health = {
+          route: "/v1/health",
+          statusCode: 200,
+          status: "ready",
+          dependencyDurationMs,
+          requestId: req.id,
+        };
+      }
       return { status: "ready", enabledDeployments: bundles.length };
-    } catch {
+    } catch (error) {
+      const dependencyDurationMs = performance.now() - checkStartedAt;
+      const timing = requestTiming.get(req);
+      if (timing) {
+        timing.health = {
+          route: "/v1/health",
+          statusCode: 503,
+          status: "unavailable",
+          dependencyDurationMs,
+          requestId: req.id,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
       return reply.code(503).send({ status: "unavailable" });
     }
   });

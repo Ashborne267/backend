@@ -1,4 +1,10 @@
 {
+  "source": {
+    "tool": "sdk/scripts/testnet-fixture.ts (Stellar testnet RPC simulation)",
+    "abiDomain": "exit",
+    "spec": "sdk/src/generated/spec.json",
+    "entry": "execute_exit"
+  },
   "bundle": {
     "environment": "testnet",
     "epoch": "integration-fixture-v1",

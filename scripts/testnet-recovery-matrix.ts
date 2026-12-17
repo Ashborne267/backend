@@ -12,6 +12,14 @@ import { createServer as httpsServer } from "node:https";
 import { createServer as portServer } from "node:net";
 import EmbeddedPostgres from "embedded-postgres";
 import { Providers } from "../src/providers.js";
+import {
+  RECOVERY_MATRIX_CASE_IDS,
+  loadOrCreateStageIndex,
+  markStageCompleted,
+  markStageInFlight,
+  shouldExecuteCase,
+  type RecoveryMatrixCaseId,
+} from "../src/recovery-matrix-index.js";
 import { Pool } from "pg";
 import { Keypair, Transaction, rpc } from "@stellar/stellar-sdk";
 import {
@@ -118,24 +126,56 @@ const endpoints = [
   "https://stellar-testnet-soroban.gateway.tatum.io",
 ];
 let failed = false;
+const freshRun = process.argv.includes("--fresh");
+const checkpointDestination = join(
+  root,
+  ".tooling/testnet/recovery-matrix-public.json",
+);
+const stageIndexDestination = join(
+  root,
+  ".tooling/testnet/recovery-matrix-stage-index.json",
+);
+let priorCheckpoint: Record<string, unknown> | undefined;
+if (!freshRun) {
+  try {
+    priorCheckpoint = JSON.parse(
+      await readFile(checkpointDestination, "utf8"),
+    ) as Record<string, unknown>;
+  } catch {}
+}
 const evidence: any = {
   checkedAt: new Date().toISOString(),
-  cases: [],
+  cases: Array.isArray(priorCheckpoint?.cases) ? [...priorCheckpoint.cases] : [],
+  stageIndex: loadOrCreateStageIndex(priorCheckpoint, RECOVERY_MATRIX_CASE_IDS),
   providerOperators: ["Stellar Development Foundation", "Tatum"],
 };
 async function checkpoint() {
-  const destination = join(
-    root,
-    ".tooling/testnet/recovery-matrix-public.json",
-  );
   await writeFile(
-    destination + ".tmp",
+    checkpointDestination + ".tmp",
     JSON.stringify(evidence, null, 2) + "\n",
   );
-  await rename(destination + ".tmp", destination);
+  await rename(checkpointDestination + ".tmp", checkpointDestination);
+  await writeFile(
+    stageIndexDestination + ".tmp",
+    JSON.stringify(evidence.stageIndex, null, 2) + "\n",
+  );
+  await rename(stageIndexDestination + ".tmp", stageIndexDestination);
 }
-async function recordCase(result: unknown) {
-  evidence.cases.push(result);
+async function recordCase(result: {
+  name: RecoveryMatrixCaseId;
+  hash: string;
+  signedEnvelopeDigest?: string;
+  [key: string]: unknown;
+}) {
+  if (!evidence.cases.some((c: any) => c.name === result.name && c.hash === result.hash)) {
+    evidence.cases.push(result);
+  }
+  markStageCompleted(
+    evidence.stageIndex,
+    result.name,
+    result.hash,
+    result.signedEnvelopeDigest,
+  );
   delete evidence.inFlight;
   await checkpoint();
 }
@@ -243,7 +283,7 @@ try {
     evidence.reusedActualSharesRaw = initial.sharesRaw;
     await checkpoint();
   }
-  async function draftAttempt() {
+  async function draftAttempt(caseId: RecoveryMatrixCaseId) {
     return reliable(() =>
       readProviders.run("testnet", async (server) => {
         const before = await accountState(bundle, server, owner);
@@ -270,13 +310,26 @@ try {
             valid_before_ledger: ledger.sequence + 36,
           },
         });
-        const review = await prepareExit(draft, bundle, server),
-          attempt = await signExit(review, bundle, wallet, server);
-        assert(attempt, "SigningInvalidated");
+        const review = await prepareExit(draft, bundle, server);
+        const outcome = await signExit(review, bundle, wallet, server);
+        assert(
+          outcome.status === "signed",
+          outcome.status === "cancelled"
+            ? outcome.reason
+            : "SigningInvalidated",
+        );
+        const attempt = outcome.attempt;
         evidence.inFlight = {
+          caseId,
           hash: attempt.txHash,
           signedEnvelopeDigest: attempt.signedEnvelopeDigest,
         };
+        markStageInFlight(
+          evidence.stageIndex,
+          caseId,
+          attempt.txHash,
+          attempt.signedEnvelopeDigest,
+        );
         await checkpoint();
         return { attempt, before };
       }),
@@ -383,9 +436,16 @@ try {
     return result;
   }
   // R06: API commits admission, but the real HTTP response is deliberately lost.
-  {
+  if (
+    shouldExecuteCase(
+      evidence.stageIndex,
+      "http_response_lost_after_durable_admission",
+    )
+  ) {
     const node = await start(false, endpoints),
-      prepared = await draftAttempt();
+      prepared = await draftAttempt(
+        "http_response_lost_after_durable_admission",
+      );
     let responseDropped = false;
     const relay = httpServer(async (request, response) => {
       try {
@@ -436,12 +496,25 @@ try {
       ...(await confirmed(resumed.base, prepared.attempt, prepared.before)),
     });
     await stop(resumed.child);
+  } else {
+    console.log(
+      "Skipping already completed case",
+      "http_response_lost_after_durable_admission",
+      evidence.stageIndex.publicHashes.http_response_lost_after_durable_admission,
+    );
   }
   // R04: two independently operated providers receive exactly the same bytes.
-  {
+  if (
+    shouldExecuteCase(
+      evidence.stageIndex,
+      "independent_provider_concurrent_submit_and_workers",
+    )
+  ) {
     const a = await start(false, endpoints),
       b = await start(false, endpoints),
-      prepared = await draftAttempt();
+      prepared = await draftAttempt(
+        "independent_provider_concurrent_submit_and_workers",
+      );
     await Promise.all([
       accepted(a.base, prepared.attempt),
       accepted(b.base, prepared.attempt, "-second-process"),
@@ -479,6 +552,13 @@ try {
     });
     await stop(first.child);
     await stop(second.child);
+  } else {
+    console.log(
+      "Skipping already completed case",
+      "independent_provider_concurrent_submit_and_workers",
+      evidence.stageIndex.publicHashes
+        .independent_provider_concurrent_submit_and_workers,
+    );
   }
   // R07: a real upstream accepts bytes before its transport response is lost.
   const cert = join(privateDir, "relay-cert.pem"),
@@ -505,12 +585,23 @@ try {
     { stdio: "ignore" },
   );
   for (const killAfterSend of [false, true]) {
+    const caseId: RecoveryMatrixCaseId = killAfterSend
+      ? "sigkill_after_provider_acceptance_before_observation"
+      : "rpc_response_lost_after_provider_acceptance";
+    if (!shouldExecuteCase(evidence.stageIndex, caseId)) {
+      console.log(
+        "Skipping already completed case",
+        caseId,
+        evidence.stageIndex.publicHashes[caseId],
+      );
+      continue;
+    }
     // The unauthenticated independent provider allows five requests per minute.
     // Leave its real quota available for the actual fallback, not bulk reads.
     console.log("Waiting for independent provider's real rate window");
     await delay(30000);
     await delay(30000);
-    const prepared = await draftAttempt();
+    const prepared = await draftAttempt(caseId);
     let sends = 0;
     let notify!: () => void;
     const sent = new Promise<void>((done) => {

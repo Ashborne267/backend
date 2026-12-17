@@ -38,6 +38,19 @@ For a confirmed application regression, inspect the deployment and use authentic
 
 For a contract or SDK interface update, validate and publish the contract evidence first, update the backend SDK and registry, then repack the frontend SDK from the reviewed backend tree. Update the archive manifest, both app/embed references, lockfile, local frontend registry and compatibility pins as one reviewed frontend change. Update sibling pins in the affected repositories to the intended reviewed release combination. Adding a profile or changing a generated ABI cannot silently pass using an old packed SDK. Backwards-compatible rollout planning is required because these repositories deploy independently; incompatible changes need a separately coordinated rollout. Current CI deliberately validates the approved release combination, rather than claiming that every repository `main` always represents one atomic release.
 
+### SDK archive rollback rehearsal
+
+To rehearse rolling back the vendored `@mierkhat/sdk` archive in `frontend`:
+
+1. **Pick a previous archive and matching sibling commits.** Inspect `.github/compatibility.json` and the `frontend` `.vendor/manifest.json` history to select a prior reviewed `mierkhat-sdk-<version>.tgz` archive, its SHA-256 digest, and the matching `backend` commit SHA whose `sdk` tree hash (`git rev-parse <backend_sha>:sdk`) equals `manifest.source_sdk_tree`.
+2. **Check epoch and ABI compatibility.** Extract `package/deployments/index.json`, `package/dist/generated/spec.json`, and `package/dist/generated/migration-spec.json` from `.vendor/<archive>`:
+   ```sh
+   tar -xOzf .vendor/<archive> package/deployments/index.json
+   ```
+   Confirm that every `(environment, epoch)` entry, `enabled` flag, `guardWasmHash`, `profileHash`, and `migration` record in the archive matches the target `backend` `sdk/deployments/index.json`, `frontend` `src/deployments.json`, and `contracts` evidence (`evidence/testnet-fixture.json` and `evidence/testnet-migration-routes.json`). Run `pnpm --filter @mierkhat/sdk check:deployments` in `backend` to validate the target deployment registry. If the rollback drops an active epoch still served by the live backend, roll back the backend deployment or coordinate `.github/compatibility.json` pins together.
+3. **Verify app and embed reference identical bytes.** In `frontend`, confirm that both `package.json` (`"file:.vendor/<archive>"`) and `embed/package.json` (`"file:../.vendor/<archive>"`) point to the exact same `.vendor/<archive>` file, that its `sha256sum` matches `.vendor/manifest.json`, and that `pnpm-lock.yaml` resolves both workspaces to that archive.
+4. **Run the compatibility check.** Run `python3 scripts/check-compatibility.py --siblings /path/to/independent/checkouts` (or `python3 scripts/check-compatibility.py` against pushed commits) to verify the archive checksum, `source_sdk_tree`, `deployments/index.json`, both generated ABIs, and both `app`/`embed` dependency references. (Note: executing `check-compatibility.py` against a rolled-back `frontend` checkout requires sibling `frontend` and `contracts` checkouts and is not reproduced in a standalone `backend`-only workspace.)
+
 ## Repeatable checks
 
 ```sh

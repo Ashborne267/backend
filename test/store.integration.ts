@@ -17,6 +17,10 @@ import registry from "../sdk/deployments/index.json" with { type: "json" };
 import { WatchService } from "../src/watches.js";
 import { Providers } from "../src/providers.js";
 import { closePool, trackPool } from "../src/close-pool.js";
+import {
+  buildSyntheticQueueBatch,
+  insertSyntheticQueueBatch,
+} from "../src/synthetic-queue.js";
 let postgres: EmbeddedPostgres, pool: Pool, store: Store, directory: string;
 beforeAll(async () => {
   directory = await mkdtemp(join(tmpdir(), "mierkhat-pg-"));
@@ -51,8 +55,20 @@ beforeAll(async () => {
     max: 5,
   }));
   store = new Store(pool, randomBytes(32));
-  await store.migrate();
-  await store.migrate();
+  const firstRun = await store.migrate();
+  expect(firstRun.map((e) => [e.migrationId, e.status])).toEqual([
+    ["001_initial.sql", "applied"],
+    ["002_setup_jobs.sql", "applied"],
+    ["003_restore_jobs.sql", "applied"],
+    ["004_withdrawal_watches.sql", "applied"],
+  ]);
+  const secondRun = await store.migrate();
+  expect(secondRun.map((e) => [e.migrationId, e.status])).toEqual([
+    ["001_initial.sql", "already_applied"],
+    ["002_setup_jobs.sql", "already_applied"],
+    ["003_restore_jobs.sql", "already_applied"],
+    ["004_withdrawal_watches.sql", "already_applied"],
+  ]);
 });
 afterAll(async () => {
   if (pool) await closePool(pool);
@@ -605,7 +621,7 @@ describe("durable private withdrawal watches", () => {
     ).toBe(false);
     const record = async (state: "met" | "unmet" | "unknown") => {
       await pool.query(
-        "UPDATE withdrawal_watches SET next_check_at=now(),lease_until=NULL WHERE id=$1",
+        "UPDATE withdrawal_watches SET next_check_at=now()-interval '1 second',lease_until=NULL WHERE id=$1",
         [id],
       );
       const row = await s.claim();
@@ -678,5 +694,227 @@ describe("durable private withdrawal watches", () => {
     expect(await s.read(id, key)).toBeUndefined();
     expect(await s.claim()).toBeUndefined();
     await s.prune();
+  });
+  it("bounds nextPollMs, records condition-kind duration, and enforces controlled-clock expiry and upstream recovery", async () => {
+    const b = sdkFixture().bundle;
+    let clock = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const metrics: Array<{ kind: string; outcome: string; durationMs: number }> = [];
+    let quoteCall = 0;
+    const providers = {
+      run: async (_env: string, _fn: (s: unknown) => Promise<unknown>) => {
+        quoteCall += 1;
+        clock += 15;
+        if (quoteCall === 1) {
+          throw new Error("temporary upstream outage");
+        }
+        return {
+          state: "met" as const,
+          checkedAt: new Date(clock).toISOString(),
+          reason: "FullFlowTested",
+          ledger: 900,
+          estimatedRaw: "100",
+          minimumRaw: "1",
+        };
+      },
+    } as unknown as Providers;
+    const s = new WatchService(pool, providers, [b], {
+      now: () => clock,
+      onEvaluationMetric: (m) => metrics.push(m),
+    });
+
+    const keyA = randomBytes(32).toString("hex");
+    const keyB = randomBytes(32).toString("hex");
+    const input = {
+      owner: sdkFixture().draft.intent.owner,
+      epoch: b.epoch,
+      kind: "exit" as const,
+      sharesRaw: "100",
+      minimumRaw: "1",
+      movementBps: 50,
+    };
+
+    const watchA = await s.create(input, keyA);
+
+    // #67 + #65: Cycle 1 fails upstream -> unknown, 0 notifications, bounded nextPollMs, metric omits capability/owner.
+    expect(await s.run()).toBe(true);
+    const readA1 = await s.read(watchA.id, keyA);
+    expect(readA1?.watch.observation).toMatchObject({
+      state: "unknown",
+      reason: "ReadUnavailable",
+    });
+    expect(readA1?.notifications).toHaveLength(0);
+    expect(readA1?.nextPollMs).toBeGreaterThanOrEqual(5_000);
+    expect(readA1?.nextPollMs).toBeLessThanOrEqual(120_000);
+
+    // #67: Advance 60s -> Cycle 2 succeeds -> 1 notification, no prior match fabricated.
+    clock += 60_000;
+    expect(await s.run()).toBe(true);
+    const readA2 = await s.read(watchA.id, keyA);
+    expect(readA2?.watch.observation).toMatchObject({
+      state: "met",
+      reason: "FullFlowTested",
+    });
+    expect(readA2?.notifications).toHaveLength(1);
+    expect(metrics).toEqual([
+      { kind: "exit", outcome: "unknown", durationMs: 15 },
+      { kind: "exit", outcome: "met", durationMs: 15 },
+    ]);
+    const serializedMetrics = JSON.stringify({
+      metrics,
+      summary: s.getEvaluationMetrics(),
+    });
+    expect(serializedMetrics).not.toContain(keyA);
+    expect(serializedMetrics).not.toContain(input.owner);
+
+    // #64: Paused/far-future next_check_at remains bounded.
+    const watchB = await s.create(input, keyB);
+    await pool.query(
+      "UPDATE withdrawal_watches SET next_check_at=$2::timestamptz WHERE id=$1",
+      [watchB.id, new Date(clock + 86_400_000).toISOString()],
+    );
+    expect((await s.read(watchB.id, keyB))?.nextPollMs).toBe(120_000);
+
+    // #66: Controlled clock at exact expiry boundary of watchA (before, at, after) with adjacent active watchB.
+    const expiryA = new Date(watchA.expiresAt).getTime();
+    clock = expiryA - 1;
+    expect((await s.read(watchA.id, keyA))?.watch.id).toBe(watchA.id);
+    expect((await s.read(watchB.id, keyB))?.watch.id).toBe(watchB.id);
+    expect(await s.prune()).toBe(0);
+
+    clock = expiryA;
+    expect(await s.read(watchA.id, keyA)).toBeUndefined();
+    expect((await s.read(watchB.id, keyB))?.watch.id).toBe(watchB.id);
+    expect(await s.prune()).toBe(1);
+
+    clock = expiryA + 500;
+    expect(await s.read(watchA.id, keyA)).toBeUndefined();
+    expect((await s.read(watchB.id, keyB))?.watch.id).toBe(watchB.id);
+  });
+
+it("claims only synthetic pending records from a mixed queue latency batch without user transaction bytes", async () => {
+  const batch = buildSyntheticQueueBatch({
+    seed: "integration-bench-v1",
+    total: 40,
+    pendingCount: 12,
+  });
+  const summary = await insertSyntheticQueueBatch(store, batch);
+  expect(summary).toEqual({ inserted: 40, pending: 12, terminal: 28 });
+
+  const workerId = randomUUID();
+  const claimedHashes: string[] = [];
+  const startNs = process.hrtime.bigint();
+  while (true) {
+    const claimed = await store.claim(workerId);
+    if (!claimed) break;
+    claimedHashes.push(claimed.tx_hash);
+    expect(["recorded", "pending", "unknown"]).toContain(claimed.state);
+    expect(claimed.encrypted).toBeTruthy();
+    expect(
+      store.unseal(
+        claimed.encrypted!,
+        `${claimed.environment}:${claimed.tx_hash}`,
+      ),
+    ).toMatch(/^synthetic-benchmark:integration-bench-v1:/);
+  }
+  const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+
+  expect(claimedHashes).toHaveLength(12);
+  expect(new Set(claimedHashes).size).toBe(12);
+  expect(elapsedMs).toBeGreaterThan(0);
+});
+  it("exposes read-only aggregate watch summary without identifiers, amounts, or capabilities", async () => {
+    const { service: s, b } = service();
+    const owner = sdkFixture().draft.intent.owner;
+    const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+    expect(await s.summary(now)).toEqual({
+      total: 0,
+      counts: { pending: 0, met: 0, unmet: 0, unknown: 0 },
+      expired: 0,
+      lastEvaluationAgeSeconds: null,
+    });
+
+    const ids = [
+      randomUUID(),
+      randomUUID(),
+      randomUUID(),
+      randomUUID(),
+      randomUUID(),
+    ];
+    const syntheticHashes = ids.map((_, idx) => `${idx}`.repeat(64));
+    const activeExpiry = new Date(now.getTime() + 3600_000);
+    const expiredExpiry = new Date(now.getTime() - 1000);
+    const observations = [
+      null,
+      {
+        state: "met",
+        checkedAt: new Date(now.getTime() - 120_000).toISOString(),
+        reason: "FullFlowTested",
+        estimatedRaw: "999999",
+      },
+      {
+        state: "unmet",
+        checkedAt: new Date(now.getTime() - 30_000).toISOString(),
+        reason: "BelowMinimum",
+        estimatedRaw: "12345",
+      },
+      {
+        state: "unknown",
+        checkedAt: new Date(now.getTime() - 90_000).toISOString(),
+        reason: "ReadUnavailable",
+      },
+      {
+        state: "met",
+        checkedAt: new Date(now.getTime() - 300_000).toISOString(),
+        reason: "FullFlowTested",
+      },
+    ];
+    for (let i = 0; i < ids.length; i++) {
+      await pool.query(
+        `INSERT INTO withdrawal_watches(id,capability_hash,owner,epoch,kind,shares_raw,minimum_raw,movement_bps,expires_at,observation)
+         VALUES($1,$2,$3,$4,'exit','777777','555555',50,$5,$6)`,
+        [
+          ids[i],
+          syntheticHashes[i],
+          owner,
+          b.epoch,
+          i === 4 ? expiredExpiry : activeExpiry,
+          observations[i],
+        ],
+      );
+    }
+
+    const summary = await s.summary(now);
+    expect(summary).toEqual({
+      total: 4,
+      counts: { pending: 1, met: 1, unmet: 1, unknown: 1 },
+      expired: 1,
+      lastEvaluationAgeSeconds: 30,
+    });
+    const serialized = JSON.stringify(summary);
+    for (const id of ids) expect(serialized).not.toContain(id);
+    for (const h of syntheticHashes) expect(serialized).not.toContain(h);
+    expect(serialized).not.toContain(owner);
+    expect(serialized).not.toContain("777777");
+    expect(serialized).not.toContain("555555");
+    expect(serialized).not.toContain("999999");
+
+    const app = await createApp({
+      store,
+      providers: new Providers({}, {}),
+      bundles: [b],
+      origins: ["http://localhost:5173"],
+    });
+    const res = await app.inject({ method: "GET", url: "/v1/watches/summary" });
+    expect(res.statusCode).toBe(200);
+    const httpBody = res.json();
+    expect(httpBody.total).toBe(4);
+    expect(httpBody.counts).toEqual({ pending: 1, met: 1, unmet: 1, unknown: 1 });
+    expect(typeof httpBody.lastEvaluationAgeSeconds).toBe("number");
+    await app.close();
+
+    await s.prune();
+    const afterPrune = await s.summary(now);
+    expect(afterPrune.expired).toBe(0);
+    expect(afterPrune.total).toBe(4);
   });
 });

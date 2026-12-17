@@ -1,0 +1,22 @@
+{
+  "referenceTimestamp": "2026-12-17T00:00:00.000Z",
+  "profile": {
+    "activeDue": 200,
+    "pausedFuture": 800,
+    "leased": 500,
+    "expired": 500
+  },
+  "expectedEarliestDueId": "00000000-0000-4000-8000-000000000001",
+  "baseline": {
+    "scanNodeType": "Index Scan",
+    "indexName": "withdrawal_watches_due",
+    "rowsRemovedByFilter": 1000,
+    "sharedHitBlocks": 36
+  },
+  "candidate": {
+    "scanNodeType": "Index Scan",
+    "indexName": "withdrawal_watches_due_covering",
+    "rowsRemovedByFilter": 500,
+    "sharedHitBlocks": 23
+  }
+}

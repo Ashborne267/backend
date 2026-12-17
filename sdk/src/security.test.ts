@@ -7,7 +7,14 @@ import {
   xdr,
 } from "@stellar/stellar-sdk";
 import { ExitController } from "./controller.js";
-import { MierkhatError, formatAmount, I128_MAX, parseAmount, rawAmount } from "./amount.js";
+import {
+  MierkhatError,
+  formatAmount,
+  I128_MAX,
+  parseAmount,
+  parseDisplayAmount,
+  rawAmount,
+} from "./amount.js";
 import {
   digest,
   hex,
@@ -30,7 +37,11 @@ import {
   decodeEnvelope,
   verifyEnvelopePolicy,
 } from "./policy.js";
-import { sdkFixture } from "./test-fixture.js";
+import {
+  SyntheticClockLedger,
+  deterministicKeypair,
+  sdkFixture,
+} from "./test-fixture.js";
 import type { WalletAdapter } from "./model.js";
 describe("R16 amounts", () => {
   it("preserves unsafe JS integers and exact decimals", () => {
@@ -45,6 +56,29 @@ describe("R16 amounts", () => {
   it("bounds raw integers", () => {
     expect(() => rawAmount((I128_MAX + 1n).toString())).toThrow();
     expect(() => rawAmount(" 1")).toThrow();
+  });
+  it("supports zero-capable read-only display parsing without changing parseAmount", () => {
+    expect(parseDisplayAmount("0", 7)).toBe("0");
+    expect(BigInt(parseDisplayAmount("0.0000000", 7))).toBe(0n);
+    expect(parseDisplayAmount("0", 0)).toBe("0");
+    expect(parseDisplayAmount("900719925.4740993", 7)).toBe("9007199254740993");
+    expect(BigInt(parseDisplayAmount("900719925.4740993", 7))).toBe(
+      9007199254740993n,
+    );
+    expect(parseDisplayAmount("0.0000001", 7)).toBe("1");
+    expect(BigInt(parseDisplayAmount(formatAmount(I128_MAX.toString(), 7), 7))).toBe(
+      I128_MAX,
+    );
+    expect(() => parseAmount("0", 7)).toThrow("Zero");
+    expect(() => parseAmount("0.00", 7)).toThrow("Zero");
+    expect(() => parseDisplayAmount("0.00000001", 7)).toThrow("Precision");
+    expect(() => parseDisplayAmount("0.0", 0)).toThrow("Precision");
+    for (const bad of ["1,000", "0,00", "1_000", "1 000", "1.000,50", "-0"]) {
+      expect(() => parseDisplayAmount(bad, 7)).toThrow("BadAmount");
+    }
+    expect(() =>
+      parseDisplayAmount(formatAmount((I128_MAX + 1n).toString(), 7), 7),
+    ).toThrow();
   });
 });
 describe("R03/R15 envelope policy", () => {
@@ -152,19 +186,30 @@ describe("R03/R15 envelope policy", () => {
       expect(() => verifyReview(f.review, d, f.bundle, f.ledger)).toThrow();
     }
   });
-  it("rejects stale and expired reviews", () => {
-    const f = sdkFixture();
+  it("rejects stale and expired reviews via independent clock and sequence advancement", () => {
+    const f = sdkFixture(false, { key: deterministicKeypair("review-clock") });
+    // Advance only timestamp -> stale review even though sequence is unchanged
+    const timeOnly = new SyntheticClockLedger(f.ledger);
+    const staleLedger = timeOnly.advanceTime(21);
+    expect(staleLedger.sequence).toBe(f.ledger.sequence);
     expect(() =>
-      verifyReview(f.review, f.draft, f.bundle, {
-        sequence: 110,
-        timestamp: "1021",
-      }),
+      verifyReview(f.review, f.draft, f.bundle, staleLedger),
     ).toThrow();
+
+    // Advance only sequence -> ledger-expired even though timestamp is unchanged
+    const seqOnly = new SyntheticClockLedger(f.ledger);
+    const expiredLedger = seqOnly.advanceSequence(24);
+    expect(expiredLedger.timestamp).toBe(f.ledger.timestamp);
     expect(() =>
-      verifyReview(f.review, f.draft, f.bundle, {
-        sequence: 124,
-        timestamp: "1120",
-      }),
+      verifyReview(f.review, f.draft, f.bundle, expiredLedger),
+    ).toThrow();
+
+    // Advance both independently past valid_before_time
+    const both = new SyntheticClockLedger(f.ledger);
+    both.advanceSequence(10);
+    both.advanceTime(120);
+    expect(() =>
+      verifyReview(f.review, f.draft, f.bundle, both.snapshot()),
     ).toThrow();
   });
 });
@@ -219,6 +264,167 @@ describe("R01/R02 late async results", () => {
     f.tx.sign(f.key);
     release(f.tx.toXDR());
     expect(await p).toBeUndefined();
+  });
+  it("keeps independent review lifecycles for two owners when one identity changes", async () => {
+    const ownerA = sdkFixture(),
+      ownerB = sdkFixture(),
+      nextOwnerA = sdkFixture();
+    const controllerA = new ExitController(),
+      controllerB = new ExitController();
+    controllerA.setDraft(ownerA.draft);
+    controllerB.setDraft(ownerB.draft);
+
+    let releasePrepareA!: (r: typeof ownerA.review) => void;
+    let releasePrepareB!: (r: typeof ownerB.review) => void;
+    const prepareA = controllerA.prepare(
+      () => new Promise((r) => (releasePrepareA = r)),
+    );
+    const prepareB = controllerB.prepare(
+      () => new Promise((r) => (releasePrepareB = r)),
+    );
+
+    // Changing owner A's draft/identity invalidates A's pending preparation without affecting B.
+    controllerA.setDraft(nextOwnerA.draft);
+    releasePrepareA(ownerA.review);
+    releasePrepareB(ownerB.review);
+    expect(await prepareA).toBeUndefined();
+    expect(await prepareB).toEqual(ownerB.review);
+
+    // Exercise a deferred wallet prompt for owner A while owner B signs independently.
+    controllerA.setDraft(ownerA.draft);
+    let currentOwnerA = ownerA.key.publicKey();
+    let signCallsA = 0;
+    let openedA!: () => void;
+    const promptOpenedA = new Promise<void>((r) => (openedA = r));
+    let releaseSignA!: (v: string) => void;
+    const walletA: WalletAdapter = {
+      identity: async () => ({
+        address: currentOwnerA,
+        networkPassphrase: ownerA.bundle.networkPassphrase,
+      }),
+      sign: async () => {
+        signCallsA++;
+        openedA();
+        return new Promise((r) => (releaseSignA = r));
+      },
+    };
+    const walletB: WalletAdapter = {
+      identity: async () => ({
+        address: ownerB.key.publicKey(),
+        networkPassphrase: ownerB.bundle.networkPassphrase,
+      }),
+      sign: async () => {
+        ownerB.tx.sign(ownerB.key);
+        return ownerB.tx.toXDR();
+      },
+    };
+
+    const signA = controllerA.signExit(
+      ownerA.review,
+      ownerA.bundle,
+      walletA,
+      async () => ownerA.ledger,
+      async () => {},
+    );
+    await promptOpenedA;
+
+    // A second prompt for owner A is blocked while the first is open, while owner B succeeds.
+    await expect(
+      controllerA.signExit(
+        ownerA.review,
+        ownerA.bundle,
+        walletA,
+        async () => ownerA.ledger,
+        async () => {},
+      ),
+    ).rejects.toThrow("PromptOpen");
+    const signedB = await controllerB.signExit(
+      ownerB.review,
+      ownerB.bundle,
+      walletB,
+      async () => ownerB.ledger,
+      async () => {},
+    );
+    expect(signedB?.txHash).toBe(hex(ownerB.tx.hash()));
+
+    currentOwnerA = nextOwnerA.key.publicKey();
+    controllerA.invalidate();
+    ownerA.tx.sign(ownerA.key);
+    releaseSignA(ownerA.tx.toXDR());
+    expect(await signA).toBeUndefined();
+    expect(signCallsA).toBe(1);
+  });
+  it("releases the prompt reservation after wallet rejection so a later prompt can acquire it without reload", async () => {
+    const f = sdkFixture(),
+      c = new ExitController();
+    c.setDraft(f.draft);
+    let signCalls = 0;
+    let opened!: () => void;
+    let promptOpened = new Promise<void>((r) => (opened = r));
+    let rejectSign!: (err: Error) => void;
+    let mode: "reject" | "sign" = "reject";
+    const wallet: WalletAdapter = {
+      identity: async () => ({
+        address: f.key.publicKey(),
+        networkPassphrase: f.bundle.networkPassphrase,
+      }),
+      sign: async () => {
+        signCalls++;
+        if (mode === "reject") {
+          opened();
+          return new Promise((_, rej) => (rejectSign = rej));
+        }
+        f.tx.sign(f.key);
+        return f.tx.toXDR();
+      },
+    };
+
+    const first = c.signExit(
+      f.review,
+      f.bundle,
+      wallet,
+      async () => f.ledger,
+      async () => {},
+    );
+    await promptOpened;
+    await expect(
+      c.signExit(
+        f.review,
+        f.bundle,
+        wallet,
+        async () => f.ledger,
+        async () => {},
+      ),
+    ).rejects.toThrow("PromptOpen");
+
+    rejectSign(new Error("UserRejected"));
+    await expect(first).rejects.toThrow("UserRejected");
+
+    // Invalidation + deferred rejection cannot revive the review or leave the reservation stuck.
+    promptOpened = new Promise<void>((r) => (opened = r));
+    const invalidated = c.signExit(
+      f.review,
+      f.bundle,
+      wallet,
+      async () => f.ledger,
+      async () => {},
+    );
+    await promptOpened;
+    c.invalidate();
+    rejectSign(new Error("UserRejected"));
+    await expect(invalidated).rejects.toThrow("UserRejected");
+
+    mode = "sign";
+    c.setDraft(f.draft);
+    const recovered = await c.signExit(
+      f.review,
+      f.bundle,
+      wallet,
+      async () => f.ledger,
+      async () => {},
+    );
+    expect(recovered?.txHash).toBe(hex(f.tx.hash()));
+    expect(signCalls).toBe(3);
   });
 });
 

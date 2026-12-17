@@ -81,7 +81,10 @@ def main():
     pins = json.loads((ROOT / ".github/compatibility.json").read_text())
     facet = pins["facet"]
     for name in ("frontend", "backend", "contracts"):
-        check(re.fullmatch(r"[0-9a-f]{40}", pins[name]) is not None, "Sibling revisions must be immutable SHAs")
+        check(
+            re.fullmatch(r"[0-9a-f]{40}", pins[name]) is not None,
+            f"Sibling revisions must be immutable SHAs ({facet} .github/compatibility.json.{name}: expected 40-char lowercase hex SHA, observed {pins[name]!r})",
+        )
 
     def read(name, path):
         check(name in ("frontend", "backend", "contracts"), "Unexpected repository")
@@ -110,21 +113,53 @@ def main():
 
     manifest = document("frontend", ".vendor/manifest.json")
     archive = manifest["archive"]
-    check(re.fullmatch(r"mierkhat-sdk-[0-9A-Za-z.-]+\.tgz", archive) is not None, "Invalid SDK archive path")
-    check(manifest["source_repository"] == "https://github.com/Mierkhat/backend", "Unexpected SDK source")
+    check(
+        re.fullmatch(r"mierkhat-sdk-[0-9A-Za-z.-]+\.tgz", archive) is not None,
+        f"Invalid SDK archive path (frontend .vendor/manifest.json.archive: observed {archive!r})",
+    )
+    expected_repo = "https://github.com/Mierkhat/backend"
+    check(
+        manifest["source_repository"] == expected_repo,
+        f"Unexpected SDK source (frontend .vendor/manifest.json.source_repository: expected {expected_repo!r}, observed {manifest['source_repository']!r})",
+    )
     packed = read("frontend", ".vendor/" + archive)
-    check(hashlib.sha256(packed).hexdigest() == manifest["sha256"], "SDK archive checksum mismatch")
+    observed_sha256 = hashlib.sha256(packed).hexdigest()
+    check(
+        observed_sha256 == manifest["sha256"],
+        f"SDK archive checksum mismatch (frontend .vendor/manifest.json.sha256: expected {manifest['sha256']}, observed .vendor/{archive} sha256 {observed_sha256})",
+    )
     package = document("frontend", "package.json")
     embed = document("frontend", "embed/package.json")
-    check(package["dependencies"]["@mierkhat/sdk"] == "file:.vendor/" + archive, "App SDK reference differs")
-    check(embed["dependencies"]["@mierkhat/sdk"] == "file:../.vendor/" + archive, "Embed SDK reference differs")
+    expected_app_ref = "file:.vendor/" + archive
+    observed_app_ref = package["dependencies"]["@mierkhat/sdk"]
+    check(
+        observed_app_ref == expected_app_ref,
+        f"App SDK reference differs (frontend package.json.dependencies.@mierkhat/sdk: expected {expected_app_ref!r}, observed {observed_app_ref!r})",
+    )
+    expected_embed_ref = "file:../.vendor/" + archive
+    observed_embed_ref = embed["dependencies"]["@mierkhat/sdk"]
+    check(
+        observed_embed_ref == expected_embed_ref,
+        f"Embed SDK reference differs (frontend embed/package.json.dependencies.@mierkhat/sdk: expected {expected_embed_ref!r}, observed {observed_embed_ref!r})",
+    )
+    def json_digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     with tarfile.open(fileobj=io.BytesIO(packed)) as tar:
         check(all(m.name.startswith("package/") and ".." not in Path(m.name).parts and not m.issym() and not m.islnk() for m in tar), "Unsafe SDK archive member")
         def packed_json(path):
             return json.load(tar.extractfile("package/" + path))
-        check(packed_json("deployments/index.json") == backend, "Packed SDK deployment registry differs")
+        packed_registry = packed_json("deployments/index.json")
+        check(
+            packed_registry == backend,
+            f"Packed SDK deployment registry differs (frontend .vendor/{archive} package/deployments/index.json sha256={json_digest(packed_registry)}, backend sdk/deployments/index.json sha256={json_digest(backend)})",
+        )
         for spec in ("spec.json", "migration-spec.json"):
-            check(packed_json("dist/generated/" + spec) == document("backend", "sdk/src/generated/" + spec), "Packed SDK ABI differs from backend: " + spec)
+            packed_abi = packed_json("dist/generated/" + spec)
+            backend_abi = document("backend", "sdk/src/generated/" + spec)
+            check(
+                packed_abi == backend_abi,
+                f"Packed SDK ABI differs from backend: {spec} (frontend .vendor/{archive} package/dist/generated/{spec} sha256={json_digest(packed_abi)}, backend sdk/src/generated/{spec} sha256={json_digest(backend_abi)})",
+            )
 
     # The packed source tree is deliberately versioned; dependency-only fixes do not rebuild it.
     if args.siblings:
@@ -133,7 +168,10 @@ def main():
         url = "https://api.github.com/repos/Mierkhat/backend/git/trees/" + pins["backend"]
         tree = json.loads(fetch_bytes(url))["tree"]
         sdk_tree = next(t["sha"] for t in tree if t["path"] == "sdk" and t["type"] == "tree")
-    check(sdk_tree == manifest["source_sdk_tree"], "SDK source tree differs; repack and update provenance before release")
+    check(
+        sdk_tree == manifest["source_sdk_tree"],
+        f"SDK source tree differs (frontend .vendor/manifest.json.source_sdk_tree: expected {sdk_tree} from backend {pins['backend']}:sdk, observed {manifest['source_sdk_tree']}); repack and update provenance before release",
+    )
     print("PASS: immutable sibling revisions, testnet pins, contract evidence, SDK checksum/source tree and both ABIs")
 
 

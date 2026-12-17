@@ -10,29 +10,23 @@ import { WatchService } from "./watches.js";
 import { reconcileOne } from "./worker.js";
 import { createJobRunner, registerScheduledJobs } from "./jobs.js";
 import { closePool, trackPool } from "./close-pool.js";
-const hosted = process.env.VERCEL === "1";
-const databaseUrl = process.env.DATABASE_URL;
-const payloadKey = process.env.PAYLOAD_KEY;
-if (!databaseUrl || !payloadKey || !/^[0-9a-f]{64}$/.test(payloadKey))
-  throw Error(
-    "Set DATABASE_URL and PAYLOAD_KEY (32 byte hex) in the server environment",
-  );
+import { parseStartupConfig } from "./config.js";
+const config = parseStartupConfig(process.env);
+const hosted = config.hosted;
+const databaseUrl = config.databaseUrl;
+const payloadKey = config.payloadKey;
 const bundles = (
   JSON.parse(
     await readFile(
-      process.env.DEPLOYMENT_REGISTRY ??
+      config.deploymentRegistry ??
         new URL("../sdk/deployments/index.json", import.meta.url),
       "utf8",
     ),
   ) as unknown[]
 ).map((v) => bundleSchema.parse(v));
 const endpoints: Record<string, string[]> = {
-  testnet: (
-    process.env.TESTNET_RPC_URLS ?? "https://soroban-testnet.stellar.org"
-  ).split(","),
-  local: (
-    process.env.LOCAL_RPC_URLS ?? "http://127.0.0.1:8000/soroban/rpc"
-  ).split(","),
+  testnet: config.testnetRpcUrls,
+  local: config.localRpcUrls,
 };
 const networks = Object.fromEntries(
   bundles.map((b) => [b.environment, b.networkPassphrase]),
@@ -40,8 +34,8 @@ const networks = Object.fromEntries(
 export const pool = trackPool(new Pool({
   connectionString: databaseUrl,
   max: hosted ? 3 : 10,
-  connectionTimeoutMillis: 5000,
-  statement_timeout: 10000,
+  connectionTimeoutMillis: config.pgConnectionTimeoutMs,
+  statement_timeout: config.pgStatementTimeoutMs,
 }));
 // Idle connection errors must not crash the service or print the client/config.
 pool.on("error", (error) => {
@@ -53,11 +47,11 @@ const store = new Store(pool, Buffer.from(payloadKey, "hex"));
 await store.migrate();
 const providers = new Providers(endpoints, networks);
 let issuer: Keypair | undefined;
-if (process.env.TESTNET_FAUCET_SECRET) {
-  issuer = Keypair.fromSecret(process.env.TESTNET_FAUCET_SECRET);
-} else if (process.env.TESTNET_FAUCET_KEY_FILE) {
+if (config.testnetFaucetSecret) {
+  issuer = Keypair.fromSecret(config.testnetFaucetSecret);
+} else if (config.testnetFaucetKeyFile) {
   const keys = JSON.parse(
-    await readFile(process.env.TESTNET_FAUCET_KEY_FILE, "utf8"),
+    await readFile(config.testnetFaucetKeyFile, "utf8"),
   );
   issuer = Keypair.fromSecret(keys.admin);
 }
@@ -82,7 +76,7 @@ export const app = await createApp({
   store,
   providers,
   bundles,
-  origins: (process.env.ALLOWED_ORIGINS ?? "http://localhost:5173").split(","),
+  origins: config.allowedOrigins,
   trustProxy: hosted,
 });
 let stopping = false;
@@ -92,9 +86,9 @@ export const jobs = createJobRunner(
     () => setup?.reconcile() ?? Promise.resolve(),
     () => watches.run(),
   ],
-  () => !stopping && process.env.WORKERS_ENABLED !== "0",
+  () => !stopping && config.workersEnabled,
 );
-registerScheduledJobs(app, process.env.CRON_SECRET, async () => {
+registerScheduledJobs(app, config.cronSecret, async () => {
   await jobs.runWindow();
   await store.prune();
   await watches.prune();
@@ -103,17 +97,17 @@ const timer = hosted
   ? undefined
   : setInterval(() => {
       void jobs.runOnce().catch(() => {});
-    }, 1000);
+    }, config.workerIntervalMs);
 const prune = hosted
   ? undefined
   : setInterval(() => {
       void store.prune().catch(() => {});
       void watches.prune().catch(() => {});
-    }, 60000);
+    }, config.pruneIntervalMs);
 if (!hosted)
   await app.listen({
-    host: process.env.HOST ?? "127.0.0.1",
-    port: Number(process.env.PORT ?? 3001),
+    host: config.host,
+    port: config.port,
   });
 let shutdownPromise: Promise<void> | undefined;
 export function shutdown(): Promise<void> {

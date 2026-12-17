@@ -918,3 +918,27 @@ it("claims only synthetic pending records from a mixed queue latency batch witho
     expect(afterPrune.total).toBe(4);
   });
 });
+
+describe("aggregate queue depth", () => {
+  it("counts lifecycle states without envelopes or identities", async () => {
+    const { a } = attempt();
+    await store.record(a, "synthetic-queue-depth-key");
+    await pool.query(
+      "INSERT INTO setup_jobs(tx_hash,owner,kind,epoch,signed_digest,state) VALUES($1,'synthetic-owner','deposit','synthetic','synthetic','unknown')",
+      ["b".repeat(64)],
+    );
+    const depth = await store.queueDepth();
+    expect(depth).toEqual({
+      attempts: { recorded: 1, pending: 0, unknown: 0, succeeded: 0, failed: 0 },
+      setupJobs: { recorded: 0, pending: 0, unknown: 1, succeeded: 0, failed: 0 },
+    });
+    const serialized = JSON.stringify(depth);
+    for (const hidden of [
+      a.signedXdr,
+      a.txHash,
+      a.review.draft.intent.owner,
+      "synthetic-owner",
+    ])
+      expect(serialized).not.toContain(hidden);
+  });
+});

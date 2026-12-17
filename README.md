@@ -86,6 +86,16 @@ docker compose exec postgres psql -U mierkhat -d mierkhat -c '\dt reset_probe'  
 
 `pnpm local` does not use Compose. Ctrl+C stops it and keeps its data; deleting `.tooling/local/postgres` resets that database.
 
+### Queue depth
+
+Operators can count transactions by lifecycle state without reading envelopes or wallet addresses:
+
+```sh
+node --env-file-if-exists=.env --import tsx src/queue-depth.ts
+```
+
+The output is one JSON object with `attempts` and `setupJobs`, each holding `recorded`, `pending`, `unknown`, `succeeded` and `failed` counts.
+
 ## Verification
 
 ```sh

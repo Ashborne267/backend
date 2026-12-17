@@ -35,6 +35,15 @@ export type AttemptRow = {
   observation: Observation | null;
   encrypted?: Buffer;
 };
+const LIFECYCLE_STATES = [
+  "recorded",
+  "pending",
+  "unknown",
+  "succeeded",
+  "failed",
+] as const;
+type StateCounts = Record<(typeof LIFECYCLE_STATES)[number], number>;
+export type QueueDepth = { attempts: StateCounts; setupJobs: StateCounts };
 export class Store {
   constructor(
     public pool: Pool,
@@ -346,6 +355,22 @@ export class Store {
       [observation, row.environment, row.tx_hash, row.version],
     );
     return !!result.rowCount;
+  }
+  /** Row counts per lifecycle state. Selects no envelope, hash or owner. */
+  async queueDepth(): Promise<QueueDepth> {
+    const zero = () =>
+      Object.fromEntries(LIFECYCLE_STATES.map((s) => [s, 0])) as StateCounts;
+    const depth: QueueDepth = { attempts: zero(), setupJobs: zero() };
+    const result = await this.pool.query<{
+      queue: keyof QueueDepth;
+      state: keyof StateCounts;
+      count: number;
+    }>(
+      `SELECT 'attempts' AS queue, state, count(*)::int AS count FROM attempts GROUP BY state
+       UNION ALL SELECT 'setupJobs', state, count(*)::int FROM setup_jobs GROUP BY state`,
+    );
+    for (const row of result.rows) depth[row.queue][row.state] = row.count;
+    return depth;
   }
   async prune(): Promise<void> {
     await this.pool.query(

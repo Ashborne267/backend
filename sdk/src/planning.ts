@@ -221,6 +221,72 @@ export async function planWithdrawal(
   }
   throw last ?? new MierkhatError("TargetUnavailable", "plan.unavailable");
 }
+export interface TargetCandidateResult {
+  epoch: string;
+  environment: DeploymentBundle["environment"];
+  guard: string;
+  available: boolean;
+  reason: string;
+  copyKey?: string;
+  targetRaw: string;
+  plan?: WithdrawalPlan;
+}
+export interface TargetComparison {
+  owner: string;
+  targetRaw: string;
+  results: TargetCandidateResult[];
+  available: TargetCandidateResult[];
+}
+export type TargetRoutePlanner = (
+  b: DeploymentBundle,
+  s: rpc.Server,
+  owner: string,
+  targetRaw: string,
+  bps?: number,
+) => Promise<WithdrawalPlan>;
+/** Compare target withdrawal candidates across a registry while preserving each route's independent outcome. */
+export async function compareTargetCandidates(
+  bundles: readonly DeploymentBundle[],
+  s: rpc.Server,
+  owner: string,
+  targetRaw: string,
+  bps = 50,
+  planRoute: TargetRoutePlanner = planWithdrawal,
+): Promise<TargetComparison> {
+  rawAmount(targetRaw);
+  const results = await Promise.all(
+    bundles.map(async (b): Promise<TargetCandidateResult> => {
+      try {
+        const plan = await planRoute(b, s, owner, targetRaw, bps);
+        return {
+          epoch: b.epoch,
+          environment: b.environment,
+          guard: b.guard,
+          available: true,
+          reason: "TargetAvailable",
+          targetRaw,
+          plan,
+        };
+      } catch (error) {
+        return {
+          epoch: b.epoch,
+          environment: b.environment,
+          guard: b.guard,
+          available: false,
+          reason: reason(error),
+          ...(error instanceof MierkhatError ? { copyKey: error.copyKey } : {}),
+          targetRaw,
+        };
+      }
+    }),
+  );
+  return {
+    owner,
+    targetRaw,
+    results,
+    available: results.filter((entry) => entry.available),
+  };
+}
 export interface MigrationQuote {
   draft: ExitDraft;
   review: Review;

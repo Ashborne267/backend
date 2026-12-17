@@ -216,6 +216,167 @@ describe("R01/R02 late async results", () => {
     release(f.tx.toXDR());
     expect(await p).toBeUndefined();
   });
+  it("keeps independent review lifecycles for two owners when one identity changes", async () => {
+    const ownerA = sdkFixture(),
+      ownerB = sdkFixture(),
+      nextOwnerA = sdkFixture();
+    const controllerA = new ExitController(),
+      controllerB = new ExitController();
+    controllerA.setDraft(ownerA.draft);
+    controllerB.setDraft(ownerB.draft);
+
+    let releasePrepareA!: (r: typeof ownerA.review) => void;
+    let releasePrepareB!: (r: typeof ownerB.review) => void;
+    const prepareA = controllerA.prepare(
+      () => new Promise((r) => (releasePrepareA = r)),
+    );
+    const prepareB = controllerB.prepare(
+      () => new Promise((r) => (releasePrepareB = r)),
+    );
+
+    // Changing owner A's draft/identity invalidates A's pending preparation without affecting B.
+    controllerA.setDraft(nextOwnerA.draft);
+    releasePrepareA(ownerA.review);
+    releasePrepareB(ownerB.review);
+    expect(await prepareA).toBeUndefined();
+    expect(await prepareB).toEqual(ownerB.review);
+
+    // Exercise a deferred wallet prompt for owner A while owner B signs independently.
+    controllerA.setDraft(ownerA.draft);
+    let currentOwnerA = ownerA.key.publicKey();
+    let signCallsA = 0;
+    let openedA!: () => void;
+    const promptOpenedA = new Promise<void>((r) => (openedA = r));
+    let releaseSignA!: (v: string) => void;
+    const walletA: WalletAdapter = {
+      identity: async () => ({
+        address: currentOwnerA,
+        networkPassphrase: ownerA.bundle.networkPassphrase,
+      }),
+      sign: async () => {
+        signCallsA++;
+        openedA();
+        return new Promise((r) => (releaseSignA = r));
+      },
+    };
+    const walletB: WalletAdapter = {
+      identity: async () => ({
+        address: ownerB.key.publicKey(),
+        networkPassphrase: ownerB.bundle.networkPassphrase,
+      }),
+      sign: async () => {
+        ownerB.tx.sign(ownerB.key);
+        return ownerB.tx.toXDR();
+      },
+    };
+
+    const signA = controllerA.signExit(
+      ownerA.review,
+      ownerA.bundle,
+      walletA,
+      async () => ownerA.ledger,
+      async () => {},
+    );
+    await promptOpenedA;
+
+    // A second prompt for owner A is blocked while the first is open, while owner B succeeds.
+    await expect(
+      controllerA.signExit(
+        ownerA.review,
+        ownerA.bundle,
+        walletA,
+        async () => ownerA.ledger,
+        async () => {},
+      ),
+    ).rejects.toThrow("PromptOpen");
+    const signedB = await controllerB.signExit(
+      ownerB.review,
+      ownerB.bundle,
+      walletB,
+      async () => ownerB.ledger,
+      async () => {},
+    );
+    expect(signedB?.txHash).toBe(hex(ownerB.tx.hash()));
+
+    currentOwnerA = nextOwnerA.key.publicKey();
+    controllerA.invalidate();
+    ownerA.tx.sign(ownerA.key);
+    releaseSignA(ownerA.tx.toXDR());
+    expect(await signA).toBeUndefined();
+    expect(signCallsA).toBe(1);
+  });
+  it("releases the prompt reservation after wallet rejection so a later prompt can acquire it without reload", async () => {
+    const f = sdkFixture(),
+      c = new ExitController();
+    c.setDraft(f.draft);
+    let signCalls = 0;
+    let opened!: () => void;
+    let promptOpened = new Promise<void>((r) => (opened = r));
+    let rejectSign!: (err: Error) => void;
+    let mode: "reject" | "sign" = "reject";
+    const wallet: WalletAdapter = {
+      identity: async () => ({
+        address: f.key.publicKey(),
+        networkPassphrase: f.bundle.networkPassphrase,
+      }),
+      sign: async () => {
+        signCalls++;
+        if (mode === "reject") {
+          opened();
+          return new Promise((_, rej) => (rejectSign = rej));
+        }
+        f.tx.sign(f.key);
+        return f.tx.toXDR();
+      },
+    };
+
+    const first = c.signExit(
+      f.review,
+      f.bundle,
+      wallet,
+      async () => f.ledger,
+      async () => {},
+    );
+    await promptOpened;
+    await expect(
+      c.signExit(
+        f.review,
+        f.bundle,
+        wallet,
+        async () => f.ledger,
+        async () => {},
+      ),
+    ).rejects.toThrow("PromptOpen");
+
+    rejectSign(new Error("UserRejected"));
+    await expect(first).rejects.toThrow("UserRejected");
+
+    // Invalidation + deferred rejection cannot revive the review or leave the reservation stuck.
+    promptOpened = new Promise<void>((r) => (opened = r));
+    const invalidated = c.signExit(
+      f.review,
+      f.bundle,
+      wallet,
+      async () => f.ledger,
+      async () => {},
+    );
+    await promptOpened;
+    c.invalidate();
+    rejectSign(new Error("UserRejected"));
+    await expect(invalidated).rejects.toThrow("UserRejected");
+
+    mode = "sign";
+    c.setDraft(f.draft);
+    const recovered = await c.signExit(
+      f.review,
+      f.bundle,
+      wallet,
+      async () => f.ledger,
+      async () => {},
+    );
+    expect(recovered?.txHash).toBe(hex(f.tx.hash()));
+    expect(signCalls).toBe(3);
+  });
 });
 
 describe("compiled ABI vectors", () => {

@@ -44,19 +44,97 @@ import {
   type SignedAttempt,
 } from "./model.js";
 export { rpc } from "@stellar/stellar-sdk";
-export async function latestLedger(server: rpc.Server): Promise<Ledger> {
-  const l = await server.getLatestLedger();
-  return { sequence: l.sequence, timestamp: l.closeTime };
+export interface RpcDiagnostic {
+  operation: string;
+  durationMs: number;
+  ledger?: number;
+  environment?: DeploymentBundle["environment"];
+  epoch?: string;
+  provider?: string;
+  ok: boolean;
+  error?: string;
+}
+export type RpcDiagnosticCallback = (event: RpcDiagnostic) => void;
+function normalizeDurationMs(startedAt: number): number {
+  const elapsed = performance.now() - startedAt;
+  return Number.isFinite(elapsed) && elapsed >= 0 ? Math.round(elapsed) : 0;
+}
+function normalizeLedger(ledger: unknown): number | undefined {
+  return typeof ledger === "number" &&
+    Number.isSafeInteger(ledger) &&
+    ledger > 0
+    ? ledger
+    : undefined;
+}
+function emitDiagnostic(
+  onDiagnostic: RpcDiagnosticCallback | undefined,
+  event: RpcDiagnostic,
+): void {
+  if (!onDiagnostic) return;
+  try {
+    onDiagnostic({
+      ...event,
+      durationMs:
+        Number.isFinite(event.durationMs) && event.durationMs >= 0
+          ? Math.round(event.durationMs)
+          : 0,
+      ledger: normalizeLedger(event.ledger),
+    });
+  } catch {
+    /* Diagnostics must never disrupt SDK read or submission paths. */
+  }
+}
+export async function latestLedger(
+  server: rpc.Server,
+  onDiagnostic?: RpcDiagnosticCallback,
+): Promise<Ledger> {
+  const startedAt = performance.now();
+  try {
+    const l = await server.getLatestLedger();
+    emitDiagnostic(onDiagnostic, {
+      operation: "latestLedger",
+      durationMs: normalizeDurationMs(startedAt),
+      ledger: l.sequence,
+      ok: true,
+    });
+    return { sequence: l.sequence, timestamp: l.closeTime };
+  } catch (error) {
+    emitDiagnostic(onDiagnostic, {
+      operation: "latestLedger",
+      durationMs: normalizeDurationMs(startedAt),
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    throw error;
+  }
 }
 export async function reviewLedger(
   server: rpc.Server,
   owner: string,
+  onDiagnostic?: RpcDiagnosticCallback,
 ): Promise<Ledger & { sourceSequence: string }> {
-  const [ledger, account] = await Promise.all([
-    latestLedger(server),
-    server.getAccount(owner),
-  ]);
-  return { ...ledger, sourceSequence: account.sequenceNumber() };
+  const startedAt = performance.now();
+  try {
+    const [ledger, account] = await Promise.all([
+      latestLedger(server),
+      server.getAccount(owner),
+    ]);
+    emitDiagnostic(onDiagnostic, {
+      operation: "reviewLedger",
+      durationMs: normalizeDurationMs(startedAt),
+      ledger: ledger.sequence,
+      ok: true,
+    });
+    return { ...ledger, sourceSequence: account.sequenceNumber() };
+  } catch (error) {
+    emitDiagnostic(onDiagnostic, {
+      operation: "reviewLedger",
+      durationMs: normalizeDurationMs(startedAt),
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    throw error;
+  }
 }
 export async function readContract(
   server: rpc.Server,
@@ -66,50 +144,157 @@ export async function readContract(
   method: string,
   args: xdr.ScVal[] = [],
   source?: Account,
+  onDiagnostic?: RpcDiagnosticCallback,
 ): Promise<xdr.ScVal> {
-  const account = source
-    ? new Account(owner, source.sequenceNumber())
-    : await server.getAccount(owner);
-  const tx = new TransactionBuilder(account, {
-    fee: "100",
-    networkPassphrase: b.networkPassphrase,
-  })
-    .addOperation(new Contract(contract).call(method, ...args))
-    .setTimeout(30)
-    .build();
-  let sim: Awaited<ReturnType<rpc.Server["simulateTransaction"]>>;
-  for (let attempt = 0; ; attempt++) {
-    try {
-      sim = await server.simulateTransaction(tx);
-      break;
-    } catch (e) {
-      if (attempt >= 1) throw e;
+  const startedAt = performance.now();
+  let selectedLedger: number | undefined;
+  try {
+    const account = source
+      ? new Account(owner, source.sequenceNumber())
+      : await server.getAccount(owner);
+    const tx = new TransactionBuilder(account, {
+      fee: "100",
+      networkPassphrase: b.networkPassphrase,
+    })
+      .addOperation(new Contract(contract).call(method, ...args))
+      .setTimeout(30)
+      .build();
+    let sim: Awaited<ReturnType<rpc.Server["simulateTransaction"]>>;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        sim = await server.simulateTransaction(tx);
+        break;
+      } catch (e) {
+        if (attempt >= 1) throw e;
+      }
     }
-  }
-  if (
-    !rpc.Api.isSimulationSuccess(sim) ||
-    rpc.Api.isSimulationRestore(sim) ||
-    !sim.result
-  ) {
-    const error = new MierkhatError(
-      "ReadUnavailable",
-      "service.unavailable",
-      true,
-    );
-    Object.assign(error, {
-      method,
-      cause: "error" in sim ? sim.error : "No readable simulation result",
+    selectedLedger = "latestLedger" in sim ? normalizeLedger(sim.latestLedger) : undefined;
+    if (
+      !rpc.Api.isSimulationSuccess(sim) ||
+      rpc.Api.isSimulationRestore(sim) ||
+      !sim.result
+    ) {
+      const error = new MierkhatError(
+        "ReadUnavailable",
+        "service.unavailable",
+        true,
+      );
+      Object.assign(error, {
+        method,
+        cause: "error" in sim ? sim.error : "No readable simulation result",
+      });
+      throw error;
+    }
+    emitDiagnostic(onDiagnostic, {
+      operation: "readContract",
+      durationMs: normalizeDurationMs(startedAt),
+      ledger: selectedLedger,
+      environment: b.environment,
+      epoch: b.epoch,
+      ok: true,
+    });
+    return sim.result.retval;
+  } catch (error) {
+    emitDiagnostic(onDiagnostic, {
+      operation: "readContract",
+      durationMs: normalizeDurationMs(startedAt),
+      ledger: selectedLedger,
+      environment: b.environment,
+      epoch: b.epoch,
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
     });
     throw error;
   }
-  return sim.result.retval;
 }
-export async function loadDeployment(
+const inflightDeployments = new WeakMap<
+  rpc.Server,
+  Map<string, Promise<DeploymentBundle>>
+>();
+const deploymentLedgers = new WeakMap<Promise<DeploymentBundle>, number>();
+export function loadDeployment(
   value: DeploymentBundle,
   server: rpc.Server,
   owner: string,
+  onDiagnostic?: RpcDiagnosticCallback,
 ): Promise<DeploymentBundle> {
-  const b = validateBundle(value);
+  const startedAt = performance.now();
+  let b: DeploymentBundle;
+  try {
+    b = validateBundle(value);
+  } catch (error) {
+    emitDiagnostic(onDiagnostic, {
+      operation: "loadDeployment",
+      durationMs: normalizeDurationMs(startedAt),
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return Promise.reject(error);
+  }
+  let serverInflight = inflightDeployments.get(server);
+  if (!serverInflight) {
+    serverInflight = new Map();
+    inflightDeployments.set(server, serverInflight);
+  }
+  const key = [
+    b.environment,
+    b.epoch,
+    b.guard,
+    b.guardWasmHash,
+    b.profileHash,
+    owner,
+    b.migration?.destination.address ?? "",
+  ].join(":");
+  let shared = serverInflight.get(key);
+  if (!shared) {
+    let promiseRef: Promise<DeploymentBundle>;
+    promiseRef = verifyDeployment(b, server, owner, (ledger) => {
+      const normalized = normalizeLedger(ledger);
+      if (normalized !== undefined) deploymentLedgers.set(promiseRef, normalized);
+    }).finally(() => {
+      if (serverInflight.get(key) === promiseRef) {
+        serverInflight.delete(key);
+      }
+    });
+    shared = promiseRef;
+    serverInflight.set(key, shared);
+  }
+  if (onDiagnostic) {
+    void shared.then(
+      () => {
+        emitDiagnostic(onDiagnostic, {
+          operation: "loadDeployment",
+          durationMs: normalizeDurationMs(startedAt),
+          ledger: deploymentLedgers.get(shared),
+          environment: b.environment,
+          epoch: b.epoch,
+          ok: true,
+        });
+      },
+      (error: unknown) => {
+        emitDiagnostic(onDiagnostic, {
+          operation: "loadDeployment",
+          durationMs: normalizeDurationMs(startedAt),
+          ledger: deploymentLedgers.get(shared),
+          environment: b.environment,
+          epoch: b.epoch,
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+    );
+  }
+  return shared;
+}
+async function verifyDeployment(
+  b: DeploymentBundle,
+  server: rpc.Server,
+  owner: string,
+  onLedger: (ledger: number | undefined) => void,
+): Promise<DeploymentBundle> {
+  const onRead: RpcDiagnosticCallback = (event) => {
+    if (event.ledger !== undefined) onLedger(event.ledger);
+  };
   const net = await server.getNetwork();
   assert(net.passphrase === b.networkPassphrase, "RpcNetwork", "network.wrong");
   const pins = [
@@ -141,6 +326,7 @@ export async function loadDeployment(
     ),
   );
   const entries = await server.getLedgerEntries(...keys);
+  if ("latestLedger" in entries) onLedger(normalizeLedger(entries.latestLedger));
   for (let n = 0; n < keys.length; n++) {
     const entry = entries.entries.find(
       (e) => e.key.toXDR("base64") === keys[n]!.toXDR("base64"),
@@ -168,7 +354,7 @@ export async function loadDeployment(
     b.tokens.map(async (token) => {
       const [decimals, symbol] = await Promise.all(
         ["decimals", "symbol"].map((method) =>
-          readContract(server, b, owner, token.address, method, [], source),
+          readContract(server, b, owner, token.address, method, [], source, onRead),
         ),
       );
       assert(
@@ -179,7 +365,7 @@ export async function loadDeployment(
     }),
   );
   const [onchainProfile, shareDecimals] = await Promise.all([
-    readContract(server, b, owner, b.guard, "profile", [], source),
+    readContract(server, b, owner, b.guard, "profile", [], source, onRead),
     readContract(
       server,
       b,
@@ -188,6 +374,7 @@ export async function loadDeployment(
       "decimals",
       [],
       source,
+      onRead,
     ),
   ]);
   assert(digest(onchainProfile.toXDR()) === b.profileHash, "ProfileChanged");
@@ -201,6 +388,7 @@ export async function loadDeployment(
       "decimals",
       [],
       source,
+      onRead,
     );
     assert(
       scValToNative(destinationDecimals) === b.migration.destinationShareDecimals,
@@ -253,62 +441,88 @@ export async function prepareExit(
   bundle: DeploymentBundle,
   server: rpc.Server,
   deploymentAlreadyChecked = false,
+  onDiagnostic?: RpcDiagnosticCallback,
 ): Promise<Review> {
-  const b = deploymentAlreadyChecked
-    ? validateBundle(bundle)
-    : await loadDeployment(bundle, server, draft.intent.owner);
-  const ledger = await latestLedger(server);
-  validateIntent(draft, b, ledger);
-  const account = await server.getAccount(draft.intent.owner);
-  const maxTime = BigInt(draft.intent.valid_before_time) - 1n;
-  assert(maxTime <= BigInt(Number.MAX_SAFE_INTEGER), "TimeOverflow");
-  const tx = new TransactionBuilder(account, {
-    fee: "100",
-    networkPassphrase: b.networkPassphrase,
-  })
-    .addOperation(
-      new Contract(b.guard).call(rootMethod(b), intentScVal(draft.intent)),
-    )
-    .setTimebounds(0, Number(maxTime))
-    .setLedgerbounds(0, draft.intent.valid_before_ledger)
-    .build();
-  const sim = await server.simulateTransaction(tx);
-  assert(
-    rpc.Api.isSimulationSuccess(sim) &&
-      !rpc.Api.isSimulationRestore(sim) &&
-      sim.result,
-    "SimulationRejected",
-    "route.unsupported",
-  );
-  const assembled = rpc.assembleTransaction(tx, sim).build();
-  verifyEnvelopePolicy(assembled, draft, b);
-  const estimate = decodeContractReceipt(sim.result.retval, !!b.migration);
-  const review: Review = {
-    reviewId: null,
-    draft: structuredClone(draft),
-    profile: b.profile,
-    transactionXdr: assembled.toXDR(),
-    envelopeDigest: digest(assembled.toEnvelope().toXDR()),
-    intentHash: intentHash(draft.intent),
-    profileHash: b.profileHash,
-    observedAuthDigest: authDigest(assembled),
-    preparedLedger: ledger.sequence,
-    preparedTime: ledger.timestamp,
-    expectedReceiveRaw: estimate.received,
-    ...(estimate.migration
-      ? {
-          expectedDestinationSharesRaw: estimate.migration.destinationShares,
-          migrationEstimate: estimate.migration,
-        }
-      : {}),
-    feeMaximumStroops: assembled.fee,
-  };
-  return verifyReview(
-    review,
-    draft,
-    b,
-    await reviewLedger(server, draft.intent.owner),
-  );
+  const startedAt = performance.now();
+  let selectedLedger: number | undefined;
+  try {
+    const b = deploymentAlreadyChecked
+      ? validateBundle(bundle)
+      : await loadDeployment(bundle, server, draft.intent.owner, onDiagnostic);
+    const ledger = await latestLedger(server, onDiagnostic);
+    selectedLedger = ledger.sequence;
+    validateIntent(draft, b, ledger);
+    const account = await server.getAccount(draft.intent.owner);
+    const maxTime = BigInt(draft.intent.valid_before_time) - 1n;
+    assert(maxTime <= BigInt(Number.MAX_SAFE_INTEGER), "TimeOverflow");
+    const tx = new TransactionBuilder(account, {
+      fee: "100",
+      networkPassphrase: b.networkPassphrase,
+    })
+      .addOperation(
+        new Contract(b.guard).call(rootMethod(b), intentScVal(draft.intent)),
+      )
+      .setTimebounds(0, Number(maxTime))
+      .setLedgerbounds(0, draft.intent.valid_before_ledger)
+      .build();
+    const sim = await server.simulateTransaction(tx);
+    assert(
+      rpc.Api.isSimulationSuccess(sim) &&
+        !rpc.Api.isSimulationRestore(sim) &&
+        sim.result,
+      "SimulationRejected",
+      "route.unsupported",
+    );
+    const assembled = rpc.assembleTransaction(tx, sim).build();
+    verifyEnvelopePolicy(assembled, draft, b);
+    const estimate = decodeContractReceipt(sim.result.retval, !!b.migration);
+    const review: Review = {
+      reviewId: null,
+      draft: structuredClone(draft),
+      profile: b.profile,
+      transactionXdr: assembled.toXDR(),
+      envelopeDigest: digest(assembled.toEnvelope().toXDR()),
+      intentHash: intentHash(draft.intent),
+      profileHash: b.profileHash,
+      observedAuthDigest: authDigest(assembled),
+      preparedLedger: ledger.sequence,
+      preparedTime: ledger.timestamp,
+      expectedReceiveRaw: estimate.received,
+      ...(estimate.migration
+        ? {
+            expectedDestinationSharesRaw: estimate.migration.destinationShares,
+            migrationEstimate: estimate.migration,
+          }
+        : {}),
+      feeMaximumStroops: assembled.fee,
+    };
+    const verified = verifyReview(
+      review,
+      draft,
+      b,
+      await reviewLedger(server, draft.intent.owner, onDiagnostic),
+    );
+    emitDiagnostic(onDiagnostic, {
+      operation: "prepareExit",
+      durationMs: normalizeDurationMs(startedAt),
+      ledger: verified.preparedLedger,
+      environment: b.environment,
+      epoch: b.epoch,
+      ok: true,
+    });
+    return verified;
+  } catch (error) {
+    emitDiagnostic(onDiagnostic, {
+      operation: "prepareExit",
+      durationMs: normalizeDurationMs(startedAt),
+      ledger: selectedLedger,
+      environment: bundle.environment,
+      epoch: bundle.epoch,
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    throw error;
+  }
 }
 export function decodeContractReceipt(
   value: xdr.ScVal,
@@ -356,117 +570,172 @@ export async function decodeReceipt(
   server: rpc.Server,
   bundle: DeploymentBundle,
   hash: string,
+  onDiagnostic?: RpcDiagnosticCallback,
 ): Promise<Observation> {
-  return decodeKnownReceipt(server, [bundle], hash);
+  return decodeKnownReceipt(server, [bundle], hash, onDiagnostic);
 }
 // Select from trusted pins using the actual root invocation, never a UI label.
 export async function decodeKnownReceipt(
   server: rpc.Server,
   bundles: DeploymentBundle[],
   hash: string,
+  onDiagnostic?: RpcDiagnosticCallback,
 ): Promise<Observation> {
-  const candidates = bundles.map((bundle) => validateBundle(bundle, "read"));
-  let b = candidates[0];
-  assert(b, "UnsupportedDeployment");
-  assert(
-    candidates.every(
-      (candidate) => candidate.networkPassphrase === b!.networkPassphrase,
-    ),
-    "LookupNetwork",
-  );
-  const result = await server.getTransaction(hash);
-  const base = {
-    hash,
-    observedAt: new Date().toISOString(),
-    rawStatus: result.status,
-  };
-  if (result.status === rpc.Api.GetTransactionStatus.NOT_FOUND)
-    return (
-      (await archivedObservation(
+  const startedAt = performance.now();
+  let b: DeploymentBundle | undefined;
+  let selectedLedger: number | undefined;
+  try {
+    const candidates = bundles.map((bundle) => validateBundle(bundle, "read"));
+    b = candidates[0];
+    assert(b, "UnsupportedDeployment");
+    assert(
+      candidates.every(
+        (candidate) => candidate.networkPassphrase === b!.networkPassphrase,
+      ),
+      "LookupNetwork",
+    );
+    const result = await server.getTransaction(hash);
+    const base = {
+      hash,
+      observedAt: new Date().toISOString(),
+      rawStatus: result.status,
+    };
+    if (result.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
+      const archived = await archivedObservation(
         b,
         hash,
         candidates.map((candidate) => candidate.guard),
-      )) ?? { ...base, state: "unknown" }
+        onDiagnostic,
+      );
+      const observation: Observation = archived ?? { ...base, state: "unknown" };
+      selectedLedger = observation.ledger;
+      emitDiagnostic(onDiagnostic, {
+        operation: "decodeKnownReceipt",
+        durationMs: normalizeDurationMs(startedAt),
+        ledger: selectedLedger,
+        environment: b.environment,
+        epoch: b.epoch,
+        provider: observation.provider,
+        ok: true,
+      });
+      return observation;
+    }
+    selectedLedger = result.ledger;
+    const tx = decodeEnvelope(
+      result.envelopeXdr.toXDR("base64"),
+      b.networkPassphrase,
     );
-  const tx = decodeEnvelope(
-    result.envelopeXdr.toXDR("base64"),
-    b.networkPassphrase,
-  );
-  assert(hex(tx.hash()) === hash, "LookupHash");
-  const root = tx.operations[0];
-  if (
-    root?.type === "invokeHostFunction" &&
-    root.func.type === "hostFunctionTypeInvokeContract"
-  ) {
-    const address = Address.fromScAddress(
-      root.func.invokeContract.contractAddress,
-    ).toString();
-    b = candidates.find((candidate) => candidate.guard === address) ?? b;
-  }
-  if (result.status === rpc.Api.GetTransactionStatus.FAILED)
-    return {
+    assert(hex(tx.hash()) === hash, "LookupHash");
+    const root = tx.operations[0];
+    if (
+      root?.type === "invokeHostFunction" &&
+      root.func.type === "hostFunctionTypeInvokeContract"
+    ) {
+      const address = Address.fromScAddress(
+        root.func.invokeContract.contractAddress,
+      ).toString();
+      b = candidates.find((candidate) => candidate.guard === address) ?? b;
+    }
+    if (result.status === rpc.Api.GetTransactionStatus.FAILED) {
+      const observation: Observation = {
+        ...base,
+        state: "failed",
+        ledger: result.ledger,
+        actualFee: result.resultXdr.feeCharged.toString(),
+      };
+      emitDiagnostic(onDiagnostic, {
+        operation: "decodeKnownReceipt",
+        durationMs: normalizeDurationMs(startedAt),
+        ledger: selectedLedger,
+        environment: b.environment,
+        epoch: b.epoch,
+        ok: true,
+      });
+      return observation;
+    }
+    let receipt: Receipt | undefined;
+    try {
+      assert(result.returnValue, "MissingReceipt");
+      receipt = decodeContractReceipt(result.returnValue, !!b.migration);
+      const op = tx.operations[0];
+      assert(
+        op?.type === "invokeHostFunction" &&
+          op.func.type === "hostFunctionTypeInvokeContract",
+        "Root",
+      );
+      const call = op.func.invokeContract;
+      assert(
+        Address.fromScAddress(call.contractAddress).toString() === b.guard &&
+          call.functionName.toString() === rootMethod(b) &&
+          call.args.length === 1,
+        "ReceiptRoot",
+      );
+      const i = decodeIntent(call.args[0]!, b);
+      const d: ExitDraft = {
+        environment: b.environment,
+        epoch: b.epoch,
+        revision: 1,
+        intent: i,
+      };
+      verifyEnvelopePolicy(tx, d, b);
+      assert(
+        receipt.profileHash === b.profileHash &&
+          receipt.intentHash === intentHash(i) &&
+          receipt.intentId === i.intent_id &&
+          receipt.owner === i.owner &&
+          receipt.sharesSpent === i.shares &&
+          BigInt(receipt.received) >= BigInt(i.min_receive) &&
+          receipt.ledger === result.ledger &&
+          (!b.migration ||
+            (!!receipt.migration &&
+              receipt.migration.destination === b.migration.destination.address &&
+              BigInt(receipt.migration.destinationShares) >=
+                BigInt(i.migration!.min_destination_shares))),
+        "ReceiptMismatch",
+      );
+    } catch {
+      receipt = undefined;
+    }
+    const observation: Observation = {
       ...base,
-      state: "failed",
+      state: "succeeded",
       ledger: result.ledger,
       actualFee: result.resultXdr.feeCharged.toString(),
+      provenance: receipt
+        ? "live-return-metadata"
+        : "confirmed-without-receipt",
+      receipt,
     };
-  let receipt: Receipt | undefined;
-  try {
-    assert(result.returnValue, "MissingReceipt");
-    receipt = decodeContractReceipt(result.returnValue, !!b.migration);
-    const op = tx.operations[0];
-    assert(
-      op?.type === "invokeHostFunction" &&
-        op.func.type === "hostFunctionTypeInvokeContract",
-      "Root",
-    );
-    const call = op.func.invokeContract;
-    assert(
-      Address.fromScAddress(call.contractAddress).toString() === b.guard &&
-        call.functionName.toString() === rootMethod(b) &&
-        call.args.length === 1,
-      "ReceiptRoot",
-    );
-    const i = decodeIntent(call.args[0]!, b);
-    const d: ExitDraft = {
+    emitDiagnostic(onDiagnostic, {
+      operation: "decodeKnownReceipt",
+      durationMs: normalizeDurationMs(startedAt),
+      ledger: selectedLedger,
       environment: b.environment,
       epoch: b.epoch,
-      revision: 1,
-      intent: i,
-    };
-    verifyEnvelopePolicy(tx, d, b);
-    assert(
-      receipt.profileHash === b.profileHash &&
-        receipt.intentHash === intentHash(i) &&
-        receipt.intentId === i.intent_id &&
-        receipt.owner === i.owner &&
-        receipt.sharesSpent === i.shares &&
-        BigInt(receipt.received) >= BigInt(i.min_receive) &&
-        receipt.ledger === result.ledger &&
-        (!b.migration ||
-          (!!receipt.migration &&
-            receipt.migration.destination === b.migration.destination.address &&
-            BigInt(receipt.migration.destinationShares) >=
-              BigInt(i.migration!.min_destination_shares))),
-      "ReceiptMismatch",
-    );
-  } catch {
-    receipt = undefined;
+      ok: true,
+    });
+    return observation;
+  } catch (error) {
+    emitDiagnostic(onDiagnostic, {
+      operation: "decodeKnownReceipt",
+      durationMs: normalizeDurationMs(startedAt),
+      ledger: selectedLedger,
+      environment: b?.environment,
+      epoch: b?.epoch,
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    throw error;
   }
-  return {
-    ...base,
-    state: "succeeded",
-    ledger: result.ledger,
-    actualFee: result.resultXdr.feeCharged.toString(),
-    receipt,
-  };
 }
 export async function submitExit(
   attempt: SignedAttempt,
   b: DeploymentBundle,
   server: rpc.Server,
   persist: (attempt: SignedAttempt) => Promise<void>,
+  onDiagnostic?: RpcDiagnosticCallback,
 ): Promise<Observation> {
+  const startedAt = performance.now();
   const verified = verifySigned(attempt.signedXdr, attempt.review, b);
   assert(
     verified.txHash === attempt.txHash &&
@@ -478,7 +747,7 @@ export async function submitExit(
     const result = await server.sendTransaction(
       decodeEnvelope(attempt.signedXdr, b.networkPassphrase),
     );
-    return {
+    const observation: Observation = {
       state:
         result.status === "PENDING" || result.status === "DUPLICATE"
           ? "pending"
@@ -487,7 +756,23 @@ export async function submitExit(
       observedAt: new Date().toISOString(),
       rawStatus: result.status,
     };
-  } catch {
+    emitDiagnostic(onDiagnostic, {
+      operation: "submitExit",
+      durationMs: normalizeDurationMs(startedAt),
+      environment: b.environment,
+      epoch: b.epoch,
+      ok: true,
+    });
+    return observation;
+  } catch (error) {
+    emitDiagnostic(onDiagnostic, {
+      operation: "submitExit",
+      durationMs: normalizeDurationMs(startedAt),
+      environment: b.environment,
+      epoch: b.epoch,
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
     return {
       state: "unknown",
       hash: attempt.txHash,
@@ -536,6 +821,7 @@ export async function archivedObservation(
   b: DeploymentBundle,
   hash: string,
   guards: string[] = [b.guard],
+  onDiagnostic?: RpcDiagnosticCallback,
 ): Promise<Observation | undefined> {
   if (
     b.environment !== "testnet" ||
@@ -543,12 +829,25 @@ export async function archivedObservation(
     !/^[a-f0-9]{64}$/.test(hash)
   )
     return;
+  const startedAt = performance.now();
+  let selectedLedger: number | undefined;
   try {
     const response = await fetch(
       "https://horizon-testnet.stellar.org/transactions/" + hash,
       { signal: AbortSignal.timeout(8000) },
     );
-    if (!response.ok) return;
+    if (!response.ok) {
+      emitDiagnostic(onDiagnostic, {
+        operation: "archivedObservation",
+        durationMs: normalizeDurationMs(startedAt),
+        environment: b.environment,
+        epoch: b.epoch,
+        provider: "horizon-testnet.stellar.org",
+        ok: false,
+        error: `HTTP ${response.status}`,
+      });
+      return;
+    }
     const r = (await response.json()) as {
       hash: string;
       envelope_xdr: string;
@@ -568,6 +867,7 @@ export async function archivedObservation(
         typeof r.successful === "boolean",
       "ArchiveHash",
     );
+    selectedLedger = r.ledger;
     const success = result.result.type === "txSuccess";
     assert(
       success === r.successful &&
@@ -593,20 +893,43 @@ export async function archivedObservation(
       guarded &&
       (!Number.isFinite(Date.parse(r.created_at)) ||
         Date.now() - Date.parse(r.created_at) < 600000);
-    return {
+    const observation: Observation = {
       hash,
       state: awaitingReceipt ? "pending" : success ? "succeeded" : "failed",
       ledger: r.ledger,
       actualFee: result.feeCharged.toString(),
       observedAt: new Date().toISOString(),
       provider: "horizon-testnet.stellar.org",
+      provenance: awaitingReceipt
+        ? "confirmed-without-receipt"
+        : "historical-archive",
       rawStatus: awaitingReceipt
         ? "SUCCESS_AWAITING_RECEIPT"
         : success
           ? "SUCCESS"
           : "FAILED",
     };
-  } catch {
+    emitDiagnostic(onDiagnostic, {
+      operation: "archivedObservation",
+      durationMs: normalizeDurationMs(startedAt),
+      ledger: selectedLedger,
+      environment: b.environment,
+      epoch: b.epoch,
+      provider: "horizon-testnet.stellar.org",
+      ok: true,
+    });
+    return observation;
+  } catch (error) {
+    emitDiagnostic(onDiagnostic, {
+      operation: "archivedObservation",
+      durationMs: normalizeDurationMs(startedAt),
+      ledger: selectedLedger,
+      environment: b.environment,
+      epoch: b.epoch,
+      provider: "horizon-testnet.stellar.org",
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
     return;
   }
 }

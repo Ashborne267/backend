@@ -1,5 +1,7 @@
 import { it, expect } from "vitest";
+import { Keypair } from "@stellar/stellar-sdk";
 import {
+  prunePendingRecords,
   readPendingRecords,
   rememberPending,
   rememberObservation,
@@ -22,6 +24,9 @@ function storage() {
     getItem: (k: string) => data.get(k) ?? null,
     setItem: (k: string, v: string) => {
       data.set(k, v);
+    },
+    removeItem: (k: string) => {
+      data.delete(k);
     },
   };
 }
@@ -135,4 +140,62 @@ it("prefers terminal sidecars over older legacy terminal records regardless of k
   s.setItem(recoveryKey(pointer), JSON.stringify({ ...pointer, state: "failed", terminal: true }));
   expect(readPendingRecords(s)[0]?.state).toBe("succeeded");
   expect(readPendingRecords({ ...s, key: n => s.key(s.length - 1 - n) })[0]?.state).toBe("succeeded");
+});
+
+it("prunes one old entry alongside a current pending pointer without removing another identity's records or retaining signed bytes (#87)", () => {
+  const s = storage();
+  const ownerA = Keypair.random().publicKey();
+  const ownerB = Keypair.random().publicKey();
+  const now = Date.parse("2026-12-17T00:00:00.000Z");
+  const maxAgeMs = 7 * 24 * 60 * 60 * 1000;
+
+  const oldEntryA = {
+    ...pointer,
+    owner: ownerA,
+    hash: "11".repeat(32),
+    createdAt: "2026-12-01T00:00:00.000Z", // 16 days old (> 7d)
+  };
+  const recentPendingA = {
+    ...pointer,
+    owner: ownerA,
+    hash: "22".repeat(32),
+    state: "pending" as const,
+    createdAt: "2026-12-16T23:00:00.000Z", // 1 hour old (<= 7d)
+  };
+  const oldEntryOtherIdentity = {
+    ...pointer,
+    owner: ownerB,
+    hash: "33".repeat(32),
+    createdAt: "2026-12-01T00:00:00.000Z", // 16 days old, different identity
+  };
+
+  expect(rememberPending(oldEntryA, s)).toBe(true);
+  expect(rememberPending(recentPendingA, s)).toBe(true);
+  expect(rememberPending(oldEntryOtherIdentity, s)).toBe(true);
+  // Attempting to store signed bytes is rejected and never retained.
+  expect(
+    rememberPending(
+      { ...recentPendingA, hash: "44".repeat(32), signedXdr: "AAAA" } as typeof recentPendingA,
+      s,
+    ),
+  ).toBe(false);
+
+  const removed = prunePendingRecords(s, {
+    now,
+    maxAgeMs,
+    owner: ownerA,
+  });
+  expect(removed).toBe(1);
+
+  const remaining = readPendingRecords(s);
+  expect(remaining).toHaveLength(2);
+  expect(remaining.map((r) => r.hash).sort()).toEqual([
+    recentPendingA.hash,
+    oldEntryOtherIdentity.hash,
+  ]);
+  for (let i = 0; i < s.length; i++) {
+    const raw = s.getItem(s.key(i)!)!;
+    expect(raw).not.toContain("signedXdr");
+    expect(raw).not.toContain("AAAA");
+  }
 });

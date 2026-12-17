@@ -7,29 +7,18 @@ import {
   rememberObservation,
   recoveryKey,
 } from "./recovery.js";
+import {
+  SyntheticClockLedger,
+  memoryStorage as storage,
+} from "./test-fixture.js";
+const clock = new SyntheticClockLedger({ timestamp: 1793095200 });
 const pointer = {
   environment: "testnet",
   epoch: "fixture",
   hash: "01".repeat(32),
   intentHash: "02".repeat(32),
-  createdAt: "2026-10-27T10:00:00.000Z",
+  createdAt: clock.iso(),
 };
-function storage() {
-  const data = new Map<string, string>();
-  return {
-    get length() {
-      return data.size;
-    },
-    key: (n: number) => [...data.keys()][n] ?? null,
-    getItem: (k: string) => data.get(k) ?? null,
-    setItem: (k: string, v: string) => {
-      data.set(k, v);
-    },
-    removeItem: (k: string) => {
-      data.delete(k);
-    },
-  };
-}
 it("keeps valid recovery records when adjacent entries are corrupt or have the wrong identity", () => {
   const s = storage();
   expect(rememberPending(pointer, s)).toBe(true);
@@ -50,15 +39,18 @@ it("never persists a signed payload through the public pointer interface", () =>
 });
 it("preserves terminal evidence against a delayed unknown observation", () => {
   const s = storage();
+  const obsClock = new SyntheticClockLedger({ timestamp: 1793095200 });
   rememberPending(pointer, s);
+  obsClock.advanceTime(5);
   rememberObservation(
     pointer,
-    { hash: pointer.hash, state: "succeeded", observedAt: pointer.createdAt },
+    { hash: pointer.hash, state: "succeeded", observedAt: obsClock.iso() },
     s,
   );
+  obsClock.advanceTime(5);
   rememberObservation(
     pointer,
-    { hash: pointer.hash, state: "unknown", observedAt: pointer.createdAt },
+    { hash: pointer.hash, state: "unknown", observedAt: obsClock.iso() },
     s,
   );
   expect(rememberPending(pointer, s)).toBe(true);

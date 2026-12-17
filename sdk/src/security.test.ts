@@ -30,7 +30,11 @@ import {
   decodeEnvelope,
   verifyEnvelopePolicy,
 } from "./policy.js";
-import { sdkFixture } from "./test-fixture.js";
+import {
+  SyntheticClockLedger,
+  deterministicKeypair,
+  sdkFixture,
+} from "./test-fixture.js";
 import type { WalletAdapter } from "./model.js";
 describe("R16 amounts", () => {
   it("preserves unsafe JS integers and exact decimals", () => {
@@ -152,19 +156,30 @@ describe("R03/R15 envelope policy", () => {
       expect(() => verifyReview(f.review, d, f.bundle, f.ledger)).toThrow();
     }
   });
-  it("rejects stale and expired reviews", () => {
-    const f = sdkFixture();
+  it("rejects stale and expired reviews via independent clock and sequence advancement", () => {
+    const f = sdkFixture(false, { key: deterministicKeypair("review-clock") });
+    // Advance only timestamp -> stale review even though sequence is unchanged
+    const timeOnly = new SyntheticClockLedger(f.ledger);
+    const staleLedger = timeOnly.advanceTime(21);
+    expect(staleLedger.sequence).toBe(f.ledger.sequence);
     expect(() =>
-      verifyReview(f.review, f.draft, f.bundle, {
-        sequence: 110,
-        timestamp: "1021",
-      }),
+      verifyReview(f.review, f.draft, f.bundle, staleLedger),
     ).toThrow();
+
+    // Advance only sequence -> ledger-expired even though timestamp is unchanged
+    const seqOnly = new SyntheticClockLedger(f.ledger);
+    const expiredLedger = seqOnly.advanceSequence(24);
+    expect(expiredLedger.timestamp).toBe(f.ledger.timestamp);
     expect(() =>
-      verifyReview(f.review, f.draft, f.bundle, {
-        sequence: 124,
-        timestamp: "1120",
-      }),
+      verifyReview(f.review, f.draft, f.bundle, expiredLedger),
+    ).toThrow();
+
+    // Advance both independently past valid_before_time
+    const both = new SyntheticClockLedger(f.ledger);
+    both.advanceSequence(10);
+    both.advanceTime(120);
+    expect(() =>
+      verifyReview(f.review, f.draft, f.bundle, both.snapshot()),
     ).toThrow();
   });
 });

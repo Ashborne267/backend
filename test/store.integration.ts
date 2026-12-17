@@ -679,4 +679,99 @@ describe("durable private withdrawal watches", () => {
     expect(await s.claim()).toBeUndefined();
     await s.prune();
   });
+  it("bounds nextPollMs, records condition-kind duration, and enforces controlled-clock expiry and upstream recovery", async () => {
+    const b = sdkFixture().bundle;
+    let clock = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const metrics: Array<{ kind: string; outcome: string; durationMs: number }> = [];
+    let quoteCall = 0;
+    const providers = {
+      run: async (_env: string, _fn: (s: unknown) => Promise<unknown>) => {
+        quoteCall += 1;
+        clock += 15;
+        if (quoteCall === 1) {
+          throw new Error("temporary upstream outage");
+        }
+        return {
+          state: "met" as const,
+          checkedAt: new Date(clock).toISOString(),
+          reason: "FullFlowTested",
+          ledger: 900,
+          estimatedRaw: "100",
+          minimumRaw: "1",
+        };
+      },
+    } as unknown as Providers;
+    const s = new WatchService(pool, providers, [b], {
+      now: () => clock,
+      onEvaluationMetric: (m) => metrics.push(m),
+    });
+
+    const keyA = randomBytes(32).toString("hex");
+    const keyB = randomBytes(32).toString("hex");
+    const input = {
+      owner: sdkFixture().draft.intent.owner,
+      epoch: b.epoch,
+      kind: "exit" as const,
+      sharesRaw: "100",
+      minimumRaw: "1",
+      movementBps: 50,
+    };
+
+    const watchA = await s.create(input, keyA);
+
+    // #67 + #65: Cycle 1 fails upstream -> unknown, 0 notifications, bounded nextPollMs, metric omits capability/owner.
+    expect(await s.run()).toBe(true);
+    const readA1 = await s.read(watchA.id, keyA);
+    expect(readA1?.watch.observation).toMatchObject({
+      state: "unknown",
+      reason: "ReadUnavailable",
+    });
+    expect(readA1?.notifications).toHaveLength(0);
+    expect(readA1?.nextPollMs).toBeGreaterThanOrEqual(5_000);
+    expect(readA1?.nextPollMs).toBeLessThanOrEqual(120_000);
+
+    // #67: Advance 60s -> Cycle 2 succeeds -> 1 notification, no prior match fabricated.
+    clock += 60_000;
+    expect(await s.run()).toBe(true);
+    const readA2 = await s.read(watchA.id, keyA);
+    expect(readA2?.watch.observation).toMatchObject({
+      state: "met",
+      reason: "FullFlowTested",
+    });
+    expect(readA2?.notifications).toHaveLength(1);
+    expect(metrics).toEqual([
+      { kind: "exit", outcome: "unknown", durationMs: 15 },
+      { kind: "exit", outcome: "met", durationMs: 15 },
+    ]);
+    const serializedMetrics = JSON.stringify({
+      metrics,
+      summary: s.getEvaluationMetrics(),
+    });
+    expect(serializedMetrics).not.toContain(keyA);
+    expect(serializedMetrics).not.toContain(input.owner);
+
+    // #64: Paused/far-future next_check_at remains bounded.
+    const watchB = await s.create(input, keyB);
+    await pool.query(
+      "UPDATE withdrawal_watches SET next_check_at=$2::timestamptz WHERE id=$1",
+      [watchB.id, new Date(clock + 86_400_000).toISOString()],
+    );
+    expect((await s.read(watchB.id, keyB))?.nextPollMs).toBe(120_000);
+
+    // #66: Controlled clock at exact expiry boundary of watchA (before, at, after) with adjacent active watchB.
+    const expiryA = new Date(watchA.expiresAt).getTime();
+    clock = expiryA - 1;
+    expect((await s.read(watchA.id, keyA))?.watch.id).toBe(watchA.id);
+    expect((await s.read(watchB.id, keyB))?.watch.id).toBe(watchB.id);
+    expect(await s.prune()).toBe(0);
+
+    clock = expiryA;
+    expect(await s.read(watchA.id, keyA)).toBeUndefined();
+    expect((await s.read(watchB.id, keyB))?.watch.id).toBe(watchB.id);
+    expect(await s.prune()).toBe(1);
+
+    clock = expiryA + 500;
+    expect(await s.read(watchA.id, keyA)).toBeUndefined();
+    expect((await s.read(watchB.id, keyB))?.watch.id).toBe(watchB.id);
+  });
 });

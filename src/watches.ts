@@ -9,10 +9,13 @@ import {
 } from "@mierkhat/sdk";
 import type { Pool } from "pg";
 import type { Providers } from "./providers.js";
+export type WatchKind = "exit" | "migration";
+export const MIN_POLL_HINT_MS = 5_000;
+export const MAX_POLL_HINT_MS = 120_000;
 export interface WatchInput {
   owner: string;
   epoch: string;
-  kind: "exit" | "migration";
+  kind: WatchKind;
   sharesRaw: string;
   minimumRaw: string;
   movementBps: number;
@@ -25,19 +28,97 @@ export interface WatchObservation {
   estimatedRaw?: string;
   minimumRaw?: string;
 }
+export interface WatchEvaluationMetric {
+  kind: WatchKind;
+  outcome: WatchObservation["state"];
+  durationMs: number;
+}
+export interface WatchKindMetrics {
+  count: number;
+  totalDurationMs: number;
+  lastDurationMs: number | null;
+}
+export type WatchMetricsSnapshot = Record<WatchKind, WatchKindMetrics>;
+export interface WatchServiceOptions {
+  now?: () => number;
+  onEvaluationMetric?: (metric: WatchEvaluationMetric) => void;
+}
+export function computeNextPollMs(params: {
+  nextCheckAt?: Date | string | number | null;
+  leaseUntil?: Date | string | number | null;
+  nowMs?: number;
+}): number {
+  const nowMs = params.nowMs ?? Date.now();
+  const toMs = (value?: Date | string | number | null): number | null => {
+    if (value === null || value === undefined) return null;
+    const ms =
+      value instanceof Date
+        ? value.getTime()
+        : typeof value === "number"
+          ? value
+          : Date.parse(value);
+    return Number.isFinite(ms) ? ms : null;
+  };
+  const nextCheckMs = toMs(params.nextCheckAt);
+  const leaseUntilMs = toMs(params.leaseUntil);
+  let targetDeltaMs = MIN_POLL_HINT_MS;
+  if (nextCheckMs !== null && nextCheckMs > nowMs) {
+    targetDeltaMs = nextCheckMs - nowMs;
+  } else if (leaseUntilMs !== null && leaseUntilMs > nowMs) {
+    targetDeltaMs = leaseUntilMs - nowMs;
+  }
+  return Math.min(
+    MAX_POLL_HINT_MS,
+    Math.max(MIN_POLL_HINT_MS, Math.round(targetDeltaMs)),
+  );
+}
 export const capabilityHash = (key: string) =>
   createHash("sha256").update(key).digest("hex");
 export class WatchService {
+  private readonly now: () => number;
+  private readonly onEvaluationMetric?: (metric: WatchEvaluationMetric) => void;
+  private readonly metrics: WatchMetricsSnapshot = {
+    exit: { count: 0, totalDurationMs: 0, lastDurationMs: null },
+    migration: { count: 0, totalDurationMs: 0, lastDurationMs: null },
+  };
   constructor(
     public pool: Pool,
     private providers: Providers,
     private bundles: DeploymentBundle[],
-  ) {}
+    options: WatchServiceOptions = {},
+  ) {
+    this.now = options.now ?? Date.now;
+    this.onEvaluationMetric = options.onEvaluationMetric;
+  }
+  private currentIso(): string {
+    return new Date(this.now()).toISOString();
+  }
+  getEvaluationMetrics(): WatchMetricsSnapshot {
+    return {
+      exit: { ...this.metrics.exit },
+      migration: { ...this.metrics.migration },
+    };
+  }
+  private recordEvaluationMetric(
+    kind: WatchKind,
+    outcome: WatchObservation["state"],
+    durationMs: number,
+  ) {
+    const safeDuration = Number.isFinite(durationMs)
+      ? Math.max(0, durationMs)
+      : 0;
+    const entry = this.metrics[kind];
+    entry.count += 1;
+    entry.totalDurationMs += safeDuration;
+    entry.lastDurationMs = safeDuration;
+    this.onEvaluationMetric?.({ kind, outcome, durationMs: safeDuration });
+  }
   async create(input: WatchInput, key: string) {
     const b = this.bundles.find((b) => b.epoch === input.epoch);
     if (!b || !!b.migration !== (input.kind === "migration"))
       throw new MierkhatError("WatchRoute", "route.unsupported");
     const id = randomUUID();
+    const nowIso = this.currentIso();
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
@@ -45,9 +126,9 @@ export class WatchService {
       // obtaining admission, rather than racing count-and-insert statements.
       await client.query("SELECT pg_advisory_xact_lock(742814)");
       const result = await client.query(
-      `INSERT INTO withdrawal_watches(id,capability_hash,owner,epoch,kind,shares_raw,minimum_raw,movement_bps,expires_at)
-      SELECT $1,$2,$3,$4,$5,$6,$7,$8,now()+interval '7 days'
-      WHERE (SELECT count(*) FROM withdrawal_watches WHERE expires_at>now())<1000 RETURNING id,expires_at`,
+      `INSERT INTO withdrawal_watches(id,capability_hash,owner,epoch,kind,shares_raw,minimum_raw,movement_bps,created_at,expires_at,next_check_at)
+      SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9::timestamptz,$9::timestamptz+interval '7 days',$9::timestamptz
+      WHERE (SELECT count(*) FROM withdrawal_watches WHERE expires_at>$9::timestamptz)<1000 RETURNING id,expires_at`,
       [
         id,
         capabilityHash(key),
@@ -57,6 +138,7 @@ export class WatchService {
         input.sharesRaw,
         input.minimumRaw,
         input.movementBps,
+        nowIso,
       ],
     );
       if (!result.rowCount) throw Error("WatchCapacity");
@@ -70,21 +152,29 @@ export class WatchService {
     }
   }
   async read(id: string, key: string) {
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
     const row = (
       await this.pool.query(
-        `SELECT id,owner,epoch,kind,shares_raw,minimum_raw,movement_bps,created_at,expires_at,observation
-      FROM withdrawal_watches WHERE id=$1 AND capability_hash=$2 AND expires_at>now()`,
-        [id, capabilityHash(key)],
+        `SELECT id,owner,epoch,kind,shares_raw,minimum_raw,movement_bps,created_at,expires_at,observation,next_check_at,lease_until
+      FROM withdrawal_watches WHERE id=$1 AND capability_hash=$2 AND expires_at>$3::timestamptz`,
+        [id, capabilityHash(key), nowIso],
       )
     ).rows[0];
     if (!row) return;
+    const { next_check_at, lease_until, ...watch } = row;
     const notifications = (
       await this.pool.query(
         `SELECT id,observation,created_at,seen_at FROM withdrawal_notifications WHERE watch_id=$1 ORDER BY created_at DESC LIMIT 20`,
         [id],
       )
     ).rows;
-    return { watch: row, notifications };
+    const nextPollMs = computeNextPollMs({
+      nextCheckAt: next_check_at,
+      leaseUntil: lease_until,
+      nowMs,
+    });
+    return { watch, notifications, nextPollMs };
   }
   async remove(id: string, key: string) {
     return !!(
@@ -104,34 +194,37 @@ export class WatchService {
     ).rowCount;
   }
   async rearm(id: string, key: string) {
+    const nowIso = this.currentIso();
     return !!(
       await this.pool.query(
-        `UPDATE withdrawal_watches SET last_eligible=false,next_check_at=now()
-    WHERE id=$1 AND capability_hash=$2 AND expires_at>now() AND (lease_until IS NULL OR lease_until<now())`,
-        [id, capabilityHash(key)],
+        `UPDATE withdrawal_watches SET last_eligible=false,next_check_at=$3::timestamptz
+    WHERE id=$1 AND capability_hash=$2 AND expires_at>$3::timestamptz AND (lease_until IS NULL OR lease_until<$3::timestamptz)`,
+        [id, capabilityHash(key), nowIso],
       )
     ).rowCount;
   }
   async claim() {
     const token = randomUUID();
+    const nowIso = this.currentIso();
     return (
       await this.pool.query(
-        `UPDATE withdrawal_watches SET lease_token=$1,lease_until=now()+interval '120 seconds'
-      WHERE id=(SELECT id FROM withdrawal_watches WHERE expires_at>now() AND next_check_at<=now()
-        AND (lease_until IS NULL OR lease_until<now()) ORDER BY next_check_at FOR UPDATE SKIP LOCKED LIMIT 1)
+        `UPDATE withdrawal_watches SET lease_token=$1,lease_until=$2::timestamptz+interval '120 seconds'
+      WHERE id=(SELECT id FROM withdrawal_watches WHERE expires_at>$2::timestamptz AND next_check_at<=$2::timestamptz
+        AND (lease_until IS NULL OR lease_until<$2::timestamptz) ORDER BY next_check_at FOR UPDATE SKIP LOCKED LIMIT 1)
       RETURNING *`,
-        [token],
+        [token, nowIso],
       )
     ).rows[0];
   }
   async record(id: string, lease: string, observation: WatchObservation) {
+    const nowIso = this.currentIso();
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
       const row = (
         await client.query(
-          `SELECT * FROM withdrawal_watches WHERE id=$1 AND lease_token=$2 AND lease_until>now() AND expires_at>now() FOR UPDATE`,
-          [id, lease],
+          `SELECT * FROM withdrawal_watches WHERE id=$1 AND lease_token=$2 AND lease_until>$3::timestamptz AND expires_at>$3::timestamptz FOR UPDATE`,
+          [id, lease, nowIso],
         )
       ).rows[0];
       if (!row) {
@@ -142,7 +235,7 @@ export class WatchService {
       const cycle = Number(row.cycle) + (notify ? 1 : 0);
       await client.query(
         `UPDATE withdrawal_watches SET observation=$3,last_eligible=$4,cycle=$5,
-        next_check_at=now()+interval '60 seconds',lease_until=NULL,lease_token=NULL WHERE id=$1 AND lease_token=$2`,
+        next_check_at=$6::timestamptz+interval '60 seconds',lease_until=NULL,lease_token=NULL WHERE id=$1 AND lease_token=$2`,
         [
           id,
           lease,
@@ -151,6 +244,7 @@ export class WatchService {
             ? row.last_eligible
             : observation.state === "met",
           cycle,
+          nowIso,
         ],
       );
       if (notify)
@@ -170,6 +264,8 @@ export class WatchService {
   async run() {
     const row = await this.claim();
     if (!row) return false;
+    const startedAt = this.now();
+    const kind: WatchKind = row.kind === "migration" ? "migration" : "exit";
     let observation: WatchObservation;
     try {
       const b = this.bundles.find((b) => b.epoch === row.epoch);
@@ -186,7 +282,7 @@ export class WatchService {
           if (BigInt(quote.destinationSharesRaw) < BigInt(row.minimum_raw))
             return {
               state: "unmet",
-              checkedAt: new Date().toISOString(),
+              checkedAt: this.currentIso(),
               reason: "BelowMinimum",
               ledger: quote.review.preparedLedger,
               estimatedRaw: quote.destinationSharesRaw,
@@ -196,7 +292,7 @@ export class WatchService {
           const r = await prepareExit(quote.draft, b, s);
           return {
             state: "met",
-            checkedAt: new Date().toISOString(),
+            checkedAt: this.currentIso(),
             reason: "FullFlowTested",
             ledger: r.preparedLedger,
             estimatedRaw: r.expectedDestinationSharesRaw,
@@ -207,7 +303,7 @@ export class WatchService {
         if (BigInt(q.receiveRaw) < BigInt(row.minimum_raw))
           return {
             state: "unmet",
-            checkedAt: new Date().toISOString(),
+            checkedAt: this.currentIso(),
             reason: "BelowMinimum",
             ledger: q.ledger,
             estimatedRaw: q.receiveRaw,
@@ -222,7 +318,7 @@ export class WatchService {
         const r = await prepareExit(d, b, s);
         return {
           state: "met",
-          checkedAt: new Date().toISOString(),
+          checkedAt: this.currentIso(),
           reason: "FullFlowTested",
           ledger: r.preparedLedger,
           estimatedRaw: r.expectedReceiveRaw,
@@ -233,16 +329,20 @@ export class WatchService {
       const code = e instanceof MierkhatError ? e.code : "ReadUnavailable";
       observation = {
         state: code === "SimulationRejected" ? "unmet" : "unknown",
-        checkedAt: new Date().toISOString(),
+        checkedAt: this.currentIso(),
         reason: code,
       };
     }
+    const durationMs = Math.max(0, this.now() - startedAt);
+    this.recordEvaluationMetric(kind, observation.state, durationMs);
     await this.record(row.id, row.lease_token, observation);
     return true;
   }
   async prune() {
-    await this.pool.query(
-      "DELETE FROM withdrawal_watches WHERE expires_at<=now()",
+    const res = await this.pool.query(
+      "DELETE FROM withdrawal_watches WHERE expires_at<=$1::timestamptz",
+      [this.currentIso()],
     );
+    return res.rowCount ?? 0;
   }
 }

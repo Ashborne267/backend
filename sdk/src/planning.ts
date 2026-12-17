@@ -147,6 +147,8 @@ export interface WithdrawalPlan {
   quote: ExitQuote;
   draft: ExitDraft;
   review: Review;
+  observedLedger: number;
+  observedAt: string;
   targetRaw: string;
   testedCandidates: number;
   holdingsRaw: string;
@@ -196,6 +198,8 @@ export async function planWithdrawal(
         quote: q,
         draft,
         review,
+        observedLedger: q.ledger,
+        observedAt: q.timestamp,
         targetRaw,
         testedCandidates: n + 1,
         holdingsRaw: account.sharesRaw,
@@ -295,4 +299,75 @@ export async function quoteMigration(
     refundAssets: review.migrationEstimate!.refundAssets,
     refundsRaw: review.migrationEstimate!.refunds,
   };
+}
+export interface MigrationCompositionPreview {
+  readOnly: true;
+  epoch: string;
+  owner: string;
+  sharesRaw: string;
+  settlementRaw: string;
+  destination: string;
+  destinationSharesRaw: string;
+  observedLedger: number;
+  observedAt: string;
+  intermediaryInputs: Array<{
+    asset: string;
+    budgetInputRaw: string;
+    convertedRaw: string;
+  }>;
+  destinationDeposits: Array<{
+    asset: string;
+    depositedRaw: string;
+  }>;
+  estimatedRefunds: Array<{
+    asset: string;
+    refundRaw: string;
+  }>;
+}
+/** Build a read-only migration composition preview from a quote without exposing signable or signed review fields. */
+export function migrationCompositionPreview(
+  b: DeploymentBundle,
+  quote: MigrationQuote,
+): MigrationCompositionPreview {
+  assert(b.migration, "MigrationRoute");
+  const migrationIntent = quote.draft.intent.migration;
+  const estimate = quote.review.migrationEstimate;
+  assert(migrationIntent && estimate, "MigrationQuote");
+  return {
+    readOnly: true,
+    epoch: b.epoch,
+    owner: quote.draft.intent.owner,
+    sharesRaw: quote.draft.intent.shares,
+    settlementRaw: quote.settlementRaw,
+    destination: estimate.destination,
+    destinationSharesRaw: quote.destinationSharesRaw,
+    observedLedger: quote.review.preparedLedger,
+    observedAt: quote.review.preparedTime,
+    intermediaryInputs: b.migration.destination_assets.map((entry, i) => ({
+      asset: entry.asset,
+      budgetInputRaw: migrationIntent.convert_inputs[i] ?? "0",
+      convertedRaw: estimate.converted[i] ?? "0",
+    })),
+    destinationDeposits: b.migration.destination_assets.map((entry, i) => ({
+      asset: entry.asset,
+      depositedRaw: quote.depositedRaw[i] ?? "0",
+    })),
+    estimatedRefunds: quote.refundAssets.map((asset, i) => ({
+      asset,
+      refundRaw: quote.refundsRaw[i] ?? "0",
+    })),
+  };
+}
+/** Run a read-only migration simulation and return separated intermediary input, deposit, and refund quantities. */
+export async function previewMigration(
+  b: DeploymentBundle,
+  s: rpc.Server,
+  owner: string,
+  shares: string,
+  bps = 50,
+): Promise<MigrationCompositionPreview> {
+  return migrationCompositionPreview(
+    b,
+    await quoteMigration(b, s, owner, shares, bps),
+  );
 }

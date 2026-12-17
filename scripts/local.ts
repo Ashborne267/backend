@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { existsSync } from "node:fs";
 import EmbeddedPostgres from "embedded-postgres";
+import { ReadinessTimeout, waitForReady } from "../src/db-readiness.js";
 const parent = resolve(fileURLToPath(new URL("../..", import.meta.url))),
   // Preserve the combined workspace's existing database; standalone clones keep
   // local credentials and data inside their own ignored repository directory.
@@ -41,7 +42,13 @@ try {
 } catch {
   await pg.initialise();
 }
-await pg.start();
+try {
+  await waitForReady(() => pg.start());
+} catch (error) {
+  // A server that exited on its own never settles stop(), so only stop a hung one.
+  if (error instanceof ReadinessTimeout) await pg.stop();
+  throw error;
+}
 console.log("Persistent PostgreSQL ready on 127.0.0.1:55432");
 process.env.DATABASE_URL = `postgresql://postgres:${config.password}@127.0.0.1:55432/postgres`;
 process.env.PAYLOAD_KEY = config.payloadKey;

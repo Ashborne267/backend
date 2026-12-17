@@ -17,13 +17,26 @@ export function rawAmount(value: string, positive = true): bigint {
   if (positive && n === 0n) throw new MierkhatError("Zero", "input.positive");
   return n;
 }
+export interface FormatAmountOptions {
+  /** Enable thousands grouping on the integer part for display. */
+  group?: boolean;
+  /** Thousands separator used when `group` is enabled (defaults to `","`). */
+  separator?: string;
+}
+export interface AmountValue {
+  raw: string;
+  decimals: number;
+}
+function assertDecimals(decimals: number): void {
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 38)
+    throw new MierkhatError("Decimals", "input.invalid");
+}
 function parseDecimalAmount(
   text: string,
   decimals: number,
   positive: boolean,
 ): string {
-  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 38)
-    throw new MierkhatError("Decimals", "input.invalid");
+  assertDecimals(decimals);
   const value = text.trim();
   if (value.length > 80) throw new MierkhatError("Overflow", "input.too_large");
   if (!/^(0|[1-9][0-9]*)(\.[0-9]+)?$/.test(value))
@@ -45,14 +58,36 @@ export function parseAmount(text: string, decimals: number): string {
 export function parseDisplayAmount(text: string, decimals: number): string {
   return parseDecimalAmount(text, decimals, false);
 }
-export function formatAmount(value: string, decimals: number): string {
+export function formatAmount(
+  value: string,
+  decimals: number,
+  options?: FormatAmountOptions,
+): string {
   rawAmount(value, false);
-  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 38)
-    throw new Error("Decimals");
-  if (!decimals) return value;
-  const digits = value.padStart(decimals + 1, "0");
-  const fraction = digits.slice(-decimals).replace(/0+$/, "");
-  return digits.slice(0, -decimals) + (fraction ? "." + fraction : "");
+  assertDecimals(decimals);
+  const separator = options?.separator ?? ",";
+  if (options?.group && (separator.length === 0 || /[0-9.-]/.test(separator)))
+    throw new MierkhatError("BadAmount", "input.invalid");
+  const digits = decimals ? value.padStart(decimals + 1, "0") : value;
+  const whole = decimals ? digits.slice(0, -decimals) : digits;
+  const fraction = decimals ? digits.slice(-decimals).replace(/0+$/, "") : "";
+  const formattedWhole = options?.group
+    ? whole.replace(/\B(?=(\d{3})+(?!\d))/g, separator)
+    : whole;
+  return formattedWhole + (fraction ? "." + fraction : "");
+}
+/** Compare two exact raw/decimal amount pairs using integer arithmetic. */
+export function compareAmount(a: AmountValue, b: AmountValue): -1 | 0 | 1 {
+  const aVal = rawAmount(a.raw, false);
+  const bVal = rawAmount(b.raw, false);
+  assertDecimals(a.decimals);
+  assertDecimals(b.decimals);
+  const scale = a.decimals - b.decimals;
+  const left = scale < 0 ? aVal * 10n ** BigInt(-scale) : aVal;
+  const right = scale > 0 ? bVal * 10n ** BigInt(scale) : bVal;
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
 }
 export function toFeeStroops(value: string): FeeStroops {
   rawAmount(value, false);

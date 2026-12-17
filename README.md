@@ -65,6 +65,27 @@ pnpm start
 
 The server reads `.env` and serializes migrations with an advisory lock. See [operations](docs/OPERATIONS.md) for deployment, recovery, retention and issuer configuration.
 
+### Stop or reset the Compose database
+
+| Command | Containers and network | Development data (`postgres` volume) |
+| --- | --- | --- |
+| `docker compose stop` | stopped, kept | kept |
+| `docker compose down` | removed | kept, reused by the next `up` |
+| `docker compose down --volumes` | removed | **deleted**: reviews, attempts, encrypted payloads, setup jobs and watches |
+
+Stop the API first. A reset cannot be undone, so submissions that are still unresolved can no longer be resumed. To see the difference on a throwaway database:
+
+```sh
+docker compose up -d --wait
+docker compose exec postgres psql -U mierkhat -d mierkhat -c 'CREATE TABLE reset_probe (id int)'
+docker compose down && docker compose up -d --wait
+docker compose exec postgres psql -U mierkhat -d mierkhat -c '\dt reset_probe'  # still listed
+docker compose down --volumes && docker compose up -d --wait
+docker compose exec postgres psql -U mierkhat -d mierkhat -c '\dt reset_probe'  # not found
+```
+
+`pnpm local` does not use Compose. Ctrl+C stops it and keeps its data; deleting `.tooling/local/postgres` resets that database.
+
 ## Verification
 
 ```sh

@@ -39,6 +39,10 @@ Configure the real issuer matching the pinned assets. No key is shipped; missing
 
 Install the frozen lockfile and run `pnpm build`. Put TLS in front and expose `/v1` on the frontend's origin. Preserve the 256 KiB request limit, restrict origins and reject client-selected RPC targets. Set `HOST` for container networking where necessary. `/v1/health` checks database access; `/v1/openapi.json` provides current schemas. SIGTERM waits for active reconciliation and closes database connections.
 
+All Fastify responses under `/v1` (including `/v1/health` on both `200` and `503`, `/v1/openapi.json`, ordinary JSON endpoints, and error responses) set `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, and `X-Robots-Tag: noindex, nofollow` via the `onSend` hook in `src/app.ts`.
+
+Intentional exemption: [public/robots.txt](../public/robots.txt) (`User-agent: *`, `Disallow: /`) is a static crawler-policy asset served by edge/static hosting outside Fastify and therefore does not pass through the `onSend` hook.
+
 ## Vercel
 
 `vercel.json` deploys the Node adapter in `api/index.js`; `/v1` requests reach the same Fastify routes and retain the 256 KiB body limit. Vercel provides TLS and trusted forwarding headers. The adapter uses a three-connection PostgreSQL pool attached to the function lifecycle. Configure a separate production database, the existing registry, `PAYLOAD_KEY`, `ALLOWED_ORIGINS=https://mierkhat.vercel.app` and the optional dedicated issuer secret in backend environment variables only. Use a direct PostgreSQL URL for session advisory locks during migrations. Build before running `pnpm typecheck:api`.

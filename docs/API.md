@@ -4,6 +4,7 @@ The service uses strict JSON/Zod validation under `/v1`. `/v1/openapi.json` is g
 
 | Method | Path | Purpose |
 | --- | --- | --- |
+| GET | `/v1/openapi.json` | Live OpenAPI 3.1.0 schema generated from validators |
 | GET | `/v1/health` | Database readiness |
 | GET | `/v1/network` | Current testnet network state |
 | GET | `/v1/accounts/{owner}` | Account, share and token balances for an optional `epoch` query |
@@ -20,8 +21,47 @@ The service uses strict JSON/Zod validation under `/v1`. `/v1/openapi.json` is g
 | POST | `/v1/exit/submit` | Verify and durably accept signed guard bytes |
 | GET | `/v1/reviews/{reviewId}` | Stored review |
 | GET | `/v1/transactions/{hash}` | Guard transaction observation |
+| POST | `/v1/withdrawals/readiness` | Complete withdrawal preflight readiness ([fields](#withdrawal-planning-migration-quote-and-watch-fields)) |
+| POST | `/v1/withdrawals/plan` | Tested share spend for a receiving target ([fields](#withdrawal-planning-migration-quote-and-watch-fields)) |
+| POST | `/v1/migrations/quote` | Bounded partial cross-asset migration simulation ([fields](#withdrawal-planning-migration-quote-and-watch-fields)) |
+| POST | `/v1/watches` | Create a 7-day opt-in condition watch ([fields](#withdrawal-planning-migration-quote-and-watch-fields)) |
+| GET | `/v1/watches/{id}` | Read a watch and its notifications ([fields](#withdrawal-planning-migration-quote-and-watch-fields)) |
+| POST | `/v1/watches/{id}/remove` | Delete a watch and cascading notifications ([fields](#withdrawal-planning-migration-quote-and-watch-fields)) |
+| POST | `/v1/watches/{id}/rearm` | Explicitly rearm a condition notification ([fields](#withdrawal-planning-migration-quote-and-watch-fields)) |
+| POST | `/v1/watches/{id}/seen` | Mark a watch notification as read ([fields](#withdrawal-planning-migration-quote-and-watch-fields)) |
 
 Consult the schema for required query/body fields. Exit submissions bind environment, deployment epoch, signed XDR, claimed hash and optional review ID. Idempotency uses `Idempotency-Key`. Conflicting or unsupported envelopes are rejected, never silently rewritten.
+
+## Withdrawal planning, migration quote and watch fields
+
+All eight tool routes are registered in [src/tools.ts](../src/tools.ts), backed by [sdk/src/planning.ts](../sdk/src/planning.ts) and [src/watches.ts](../src/watches.ts) (see also [exit tools](EXIT_TOOLS.md)).
+
+- **`POST /v1/withdrawals/readiness`**
+  - Request ([`common`](../src/tools.ts#L15-L21)): `owner`, `epoch`, optional `movementBps` (integer `1..500`, default `50`).
+  - Response ([`WithdrawalReadiness`](../sdk/src/planning.ts#L59-L74)): `owner`, `epoch`, `status` (`"full" | "partial" | "blocked" | "setup" | "empty" | "unknown"`), `observedLedger`, `observedAt`, `checkedAt`, `reason`, `testedCandidates`, and optional `holdingsRaw`, `testedSharesRaw`, `estimatedReceiveRaw`, `minimumReceiveRaw`, `feeMaximumStroops`, `quote`.
+- **`POST /v1/withdrawals/plan`**
+  - Request ([`src/tools.ts`](../src/tools.ts#L144-L154)): `owner`, `epoch`, `targetRaw` (positive integer string), optional `movementBps`.
+  - Response ([`WithdrawalPlan`](../sdk/src/planning.ts#L146-L153)): `quote`, `draft`, `review`, `targetRaw`, `testedCandidates`, `holdingsRaw`.
+- **`POST /v1/migrations/quote`**
+  - Request ([`src/tools.ts`](../src/tools.ts#L156-L166)): `owner`, `epoch`, `sharesRaw` (positive integer string), optional `movementBps`.
+  - Response ([`MigrationQuote`](../sdk/src/planning.ts#L224-L232)): `draft`, `review`, `settlementRaw`, `destinationSharesRaw`, `depositedRaw`, `refundAssets`, `refundsRaw`.
+- **`POST /v1/watches`**
+  - Header ([`capability`](../src/tools.ts#L22)): `X-Watch-Key` (64 lowercase hex characters).
+  - Request ([`src/tools.ts`](../src/tools.ts#L168-L183)): `owner`, `epoch`, `kind` (`"exit" | "migration"`), `sharesRaw`, `minimumRaw`, optional `movementBps`.
+  - Response ([`WatchService.create`](../src/watches.ts#L36-L71)): `id` (UUID), `expiresAt`.
+- **`GET /v1/watches/{id}`**
+  - Path & header ([`src/tools.ts`](../src/tools.ts#L184-L194)): `id` (UUID), `X-Watch-Key`.
+  - Response ([`WatchService.read`](../src/watches.ts#L72-L88)): `watch` (`id`, `owner`, `epoch`, `kind`, `shares_raw`, `minimum_raw`, `movement_bps`, `created_at`, `expires_at`, `observation`) and `notifications` (`id`, `observation`, `created_at`, `seen_at`); `404` `{ code: "NotFound", copyKey: "watch.not_found" }` when missing, expired, or wrong capability.
+- **`POST /v1/watches/{id}/remove`**
+  - Path & header: `id` (UUID), `X-Watch-Key`.
+  - Response ([`src/tools.ts`](../src/tools.ts#L195-L199)): `{ removed: true }`; `404` `{ code: "NotFound" }` when missing or wrong capability.
+- **`POST /v1/watches/{id}/rearm`**
+  - Path & header: `id` (UUID), `X-Watch-Key`.
+  - Response ([`src/tools.ts`](../src/tools.ts#L200-L204)): `{ rearmed: true }`; `409` `{ code: "WatchBusy", copyKey: "watch.busy" }` when missing or currently leased.
+- **`POST /v1/watches/{id}/seen`**
+  - Path & header: `id` (UUID), `X-Watch-Key`.
+  - Request ([`src/tools.ts`](../src/tools.ts#L205-L210)): `notification` (UUID).
+  - Response: `{ seen: true }`; `404` `{ code: "NotFound" }` when missing or wrong capability.
 
 ## Vault and output selection
 

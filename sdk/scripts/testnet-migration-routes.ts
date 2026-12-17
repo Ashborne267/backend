@@ -33,14 +33,88 @@ import {
   validateBundle,
   type DeploymentBundle,
 } from "../src/index.js";
+import {
+  assertRehearsalHasNoReceipt,
+  buildMigrationRehearsalOutput,
+  type MigrationCliOutput,
+  type SimulatedRouteEstimate,
+} from "../src/migration-rehearsal.js";
 const root = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
-const privateDir = resolve(root, ".tooling/testnet/migration-routes");
-await mkdir(privateDir, { recursive: true, mode: 0o700 });
 const evidencePath = resolve(
   root,
   "contracts/evidence/testnet-migration-routes.json",
 );
 const registryPath = resolve(root, "backend/sdk/deployments/index.json");
+
+function argValue(flag: string): string | undefined {
+  const index = process.argv.indexOf(flag);
+  return index >= 0 ? process.argv[index + 1] : undefined;
+}
+
+const rehearsalMode =
+  process.argv.includes("--rehearsal") || process.argv.includes("--fixture");
+
+if (rehearsalMode) {
+  const fixturePath = argValue("--fixture");
+  let output: MigrationCliOutput;
+  if (fixturePath) {
+    const raw = JSON.parse(await readFile(fixturePath, "utf8")) as
+      | MigrationCliOutput
+      | { routes: SimulatedRouteEstimate[] };
+    output =
+      "mode" in raw && "simulated" in raw && "committed" in raw
+        ? raw
+        : buildMigrationRehearsalOutput(raw.routes);
+  } else {
+    const registry = (
+      JSON.parse(await readFile(registryPath, "utf8")) as unknown[]
+    ).map((b) => bundleSchema.parse(b));
+    const base = registry[0]!;
+    const dual = registry.find(
+      (b) =>
+        !b.migration &&
+        b.profile.assets.length === 2 &&
+        b.profile.settlement === base.profile.settlement,
+    )!;
+    const single = registry.find(
+      (b) =>
+        !b.migration &&
+        b.profile.assets.length === 1 &&
+        b.profile.assets[0]!.asset === b.profile.settlement,
+    )!;
+    assert(dual && single, "MigrationSourcesMissing");
+    output = buildMigrationRehearsalOutput([
+      {
+        label: "migration_dual_to_mkout",
+        epoch: "migration-dual-to-mkout-v1",
+        destination: single.profile.vault.address,
+        simulatedAmounts: {
+          destinationShares: "0",
+          deposited: ["0"],
+          converted: ["0"],
+          refunds: ["0"],
+        },
+      },
+      {
+        label: "migration_mkout_to_dual",
+        epoch: "migration-mkout-to-dual-v1",
+        destination: dual.profile.vault.address,
+        simulatedAmounts: {
+          destinationShares: "0",
+          deposited: ["0"],
+          converted: ["0", "0"],
+          refunds: ["0", "0"],
+        },
+      },
+    ]);
+  }
+  assertRehearsalHasNoReceipt(output);
+  console.log(JSON.stringify(output, null, 2));
+  process.exit();
+}
+
+const privateDir = resolve(root, ".tooling/testnet/migration-routes");
+await mkdir(privateDir, { recursive: true, mode: 0o700 });
 const registry = (
   JSON.parse(await readFile(registryPath, "utf8")) as unknown[]
 ).map((b) => bundleSchema.parse(b));
@@ -105,6 +179,7 @@ async function submit(
         !rpc.Api.isSimulationRestore(simulation),
       "PreparationRejected:" + label,
     );
+    console.log("[simulated]", label);
     const tx = rpc.assembleTransaction(raw, simulation).build();
     tx.sign(owner);
     bytes = tx.toXDR();
@@ -126,7 +201,7 @@ async function submit(
         returnValue: result.returnValue?.toXDR("base64"),
       };
       await save();
-      console.log(label, prior.hash);
+      console.log("[committed]", label, prior.hash, "ledger=" + result.ledger);
       return result.returnValue;
     }
     if (attempt === 0) {

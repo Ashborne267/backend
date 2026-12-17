@@ -28,6 +28,17 @@ export interface WatchObservation {
   estimatedRaw?: string;
   minimumRaw?: string;
 }
+export interface WatchSummary {
+  total: number;
+  counts: {
+    pending: number;
+    met: number;
+    unmet: number;
+    unknown: number;
+  };
+  expired: number;
+  lastEvaluationAgeSeconds: number | null;
+}
 export interface WatchEvaluationMetric {
   kind: WatchKind;
   outcome: WatchObservation["state"];
@@ -337,6 +348,42 @@ export class WatchService {
     this.recordEvaluationMetric(kind, observation.state, durationMs);
     await this.record(row.id, row.lease_token, observation);
     return true;
+  }
+  /** Return read-only aggregate watch counts and last evaluation age without identifiers, amounts, or capabilities. */
+  async summary(now = new Date()): Promise<WatchSummary> {
+    const row = (
+      await this.pool.query(
+        `SELECT
+          count(*) FILTER (WHERE expires_at > $1)::int AS total,
+          count(*) FILTER (WHERE expires_at > $1 AND observation IS NULL)::int AS pending,
+          count(*) FILTER (WHERE expires_at > $1 AND observation->>'state' = 'met')::int AS met,
+          count(*) FILTER (WHERE expires_at > $1 AND observation->>'state' = 'unmet')::int AS unmet,
+          count(*) FILTER (WHERE expires_at > $1 AND observation->>'state' = 'unknown')::int AS unknown,
+          count(*) FILTER (WHERE expires_at <= $1)::int AS expired,
+          MAX((observation->>'checkedAt')::timestamptz) FILTER (WHERE expires_at > $1 AND observation ? 'checkedAt') AS last_checked_at
+        FROM withdrawal_watches`,
+        [now],
+      )
+    ).rows[0];
+    const lastEvaluationAgeSeconds = row.last_checked_at
+      ? Math.max(
+          0,
+          Math.floor(
+            (now.getTime() - new Date(row.last_checked_at).getTime()) / 1000,
+          ),
+        )
+      : null;
+    return {
+      total: row.total,
+      counts: {
+        pending: row.pending,
+        met: row.met,
+        unmet: row.unmet,
+        unknown: row.unknown,
+      },
+      expired: row.expired,
+      lastEvaluationAgeSeconds,
+    };
   }
   async prune() {
     const res = await this.pool.query(

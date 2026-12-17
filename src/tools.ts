@@ -80,6 +80,17 @@ export function exitToolPaths() {
       ),
       parameters: headers.slice(1),
     },
+    "/v1/watches/summary": {
+      get: {
+        summary: "Read-only aggregate watch status summary for operators",
+        responses: {
+          "200": {
+            description:
+              "Aggregate watch counts by status and last evaluation age without identifiers, amounts or capabilities",
+          },
+        },
+      },
+    },
     "/v1/watches/{id}": {
       get: {
         summary: "Read a watch and its notifications",
@@ -185,6 +196,7 @@ export async function registerExitTools(
     z.object({ id: z.uuid() }).parse(req.params).id;
   const key = (req: { headers: Record<string, unknown> }) =>
     capability.parse(req.headers["x-watch-key"]);
+  app.get("/v1/watches/summary", async () => watches.summary());
   app.get("/v1/watches/:id", async (req, reply) => {
     const result = await watches.read(id(req), key(req));
     return (

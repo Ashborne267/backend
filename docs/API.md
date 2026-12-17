@@ -30,6 +30,18 @@ The service uses strict JSON/Zod validation under `/v1`. `/v1/openapi.json` is g
 | POST | `/v1/watches/{id}/rearm` | Explicitly rearm a condition notification ([fields](#withdrawal-planning-migration-quote-and-watch-fields)) |
 | POST | `/v1/watches/{id}/seen` | Mark a watch notification as read ([fields](#withdrawal-planning-migration-quote-and-watch-fields)) |
 
+## Verifying setup, exit and migration hashes
+
+Use the tracking endpoint that matches the submitted action:
+
+| Action | Submit path | Tracking path | Expected public evidence |
+| --- | --- | --- | --- |
+| Setup (`trustlines`, `deposit`, `restore`) | `POST /v1/setup/submit` | `GET /v1/setup/transactions/{hash}` | `Observation` (`state`, `txHash`, `rawStatus`, `ledger`) from `SetupService.status`; encrypted `signed_xdr` is never returned. |
+| Guarded exit (`execute_exit`) | `POST /v1/exit/submit` | `GET /v1/transactions/{hash}?environment={environment}` | `Observation` with `state`, `rawStatus` (such as `SUCCESS_AWAITING_RECEIPT` before RPC metadata arrives) and decoded exit `receipt` (`shares`, output amounts, `profileHash`) when available. |
+| Migration (`execute_migration`) | `POST /v1/exit/submit` | `GET /v1/transactions/{hash}?environment={environment}` | `Observation` with `state`, `rawStatus` and decoded `receipt.migration` (destination shares, deposits, conversions and refunds) bound to `execute_migration`. |
+
+`GET /v1/transactions/{hash}` requires an `environment` query parameter (`testnet` or `local`, see `src/app.ts`). If `environment=testnet` is queried for a hash recorded in `setup_jobs`, `GET /v1/transactions/{hash}?environment=testnet` delegates to `SetupService.status`. `GET /v1/setup/transactions/{hash}` takes no `environment` query and observes testnet setup transactions directly.
+
 Consult the schema for required query/body fields. Exit submissions bind environment, deployment epoch, signed XDR, claimed hash and optional review ID. Idempotency uses `Idempotency-Key`. Conflicting or unsupported envelopes are rejected, never silently rewritten.
 
 ## Withdrawal planning, migration quote and watch fields
@@ -75,7 +87,7 @@ For a tracked exit, receipt decoding uses its stored epoch. For an untracked has
 
 ## Amounts and SDK
 
-Raw quantities are integer strings, not floating-point JSON numbers. Token metadata controls display conversion; shares, assets, settlement and fee stroops are distinct units. A quote estimate is not the signed minimum. Intent hash, transaction hash and signed-envelope digest serve different purposes; see [architecture](ARCHITECTURE.md).
+Raw quantities are integer strings, not floating-point JSON numbers. Token metadata controls display conversion; shares, assets, settlement and fee stroops are distinct units. A quote estimate is not the signed minimum. Intent hash, transaction hash and signed-envelope digest serve different purposes; see [architecture](ARCHITECTURE.md). `parseAmount` enforces strictly positive values for signing flows, while `parseDisplayAmount` allows zero for read-only display conversion.
 
 `sdk/src/index.ts` exports amount conversion, generated ABI types, deployment validation, network/account reads, quotes, preparation, independent review/signature verification, signing, submission, receipt decoding and recovery. `ExitController` invalidates stale reviews and wallet prompts when identity/epoch changes.
 

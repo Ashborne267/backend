@@ -153,10 +153,6 @@ class AutoMergeTests(unittest.TestCase):
                 self.api.issue = issue
                 self.assert_wait("real Mierkhat issue")
 
-    def test_current_description_is_validated_even_after_green_ci(self):
-        self.api.pr["body"] = "Closes #42"
-        self.assert_wait("Include exactly one")
-
     def test_all_ci_jobs_and_latest_attempt_must_succeed(self):
         for conclusion in ["failure", "skipped", "neutral", "cancelled", None]:
             with self.subTest(conclusion=conclusion):

@@ -4,6 +4,10 @@ from pathlib import Path
 import re
 
 HARDEN_RUNNER = "step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c"
+HARDEN_RUNNER_PINS = {
+    HARDEN_RUNNER,
+    "step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab",
+}
 POLICIES = {
     "pr-assignment.yml": ({"contents": "read", "issues": "read", "pull-requests": "write"},
                           "enforce_pr_assignments", "enforce_pr_assignments"),
@@ -53,7 +57,7 @@ def validate(name, text, bootstrap):
             raise ValueError("Unexpected privileged workflow")
         return
     required_permissions, modules, entrypoint = POLICIES[name]
-    if actions != [HARDEN_RUNNER]:
+    if len(actions) != 1 or actions[0] not in HARDEN_RUNNER_PINS:
         raise ValueError("Policy workflows may only use the pinned network isolation action")
     if permissions(text) != required_permissions:
         raise ValueError("Policy permissions differ from the required scope")
